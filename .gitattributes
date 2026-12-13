@@ -1,0 +1,5 @@
+# Conserver les octets et les fins de ligne des traces de référence.
+*.gpx -text whitespace=cr-at-eol
+# Conserver à l’identique les deux fichiers provenant d’OsmAnd-resources.
+resources/LICENSE -text
+resources/routing/routing.xml -text

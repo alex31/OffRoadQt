@@ -1,0 +1,16 @@
+/OffRoad/
+/OsmAnd/
+/resources/
+/.offroad-git-*/
+/*.zip
+/ecarts.md
+/moteur/classes/
+/tests/.xvfb/
+__pycache__/
+/paquets/
+/build*/
+/*.gpw
+/*.gpx
+!/exemple.gpx
+/*.pdf
+*.obf

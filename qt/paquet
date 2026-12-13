@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+cd -- "$(dirname -- "$0")/.."
+dest=paquets
+name="OffRoadQt-linux-$(uname -m).tar.xz"
+mkdir -p "$dest"
+temp=$(mktemp -d "$dest/.offroadqt-XXXXXXXX")
+trap 'rm -rf -- "$temp"' EXIT
+base=$temp/OffRoadQt
+mkdir -p "$base/qt" "$base/resources/routing" "$base/demonstration"
+install -m 755 qt/build/offroad-qt "$base/offroad-qt"
+install -m 644 qt/*.cpp qt/*.h qt/.clang-format qt/CMakeLists.txt qt/offroad.svg qt/occitanie.tsv qt/README.md qt/COPYING "$base/qt"
+install -m 644 resources/routing/routing.xml "$base/resources/routing/"
+install -m 644 resources/LICENSE "$base/resources/"
+install -m 644 exemple.gpx "$base/"
+for trace in vtt-ariege vtt-ariege-sans-gues enduro-herault toulouse; do
+    install -m 644 "demonstration/$trace.gpx" "$base/demonstration/"
+done
+cat > "$base/README.md" <<'NOTE'
+# OffRoad Qt pour Linux
+
+Depuis le dossier extrait, lancer `./offroad-qt`. La fenêtre nécessite OpenGL 3.2 ou supérieur. Pour ajouter le raccourci KDE, conserver ce dossier à son emplacement définitif puis exécuter `./offroad-qt --installer` avec le compte courant.
+
+Les cartes OBF restent dans `~/.OffRoad/maps/`. Pour utiliser un autre dossier ou ajouter les cartes d’Occitanie, ouvrir **Cartes** avec **Ctrl+G**. Le calcul et le rendu fonctionnent sans réseau et sans JVM.
+
+Voir [le guide de prise en main, les dépendances, les limites et la reconstruction](qt/README.md). Les exemples sont des essais sur carte. Ils n’ont pas été reconnus sur le terrain.
+NOTE
+tar -C "$temp" --sort=name --owner=0 --group=0 -cJf "$temp/$name" OffRoadQt
+mv -- "$temp/$name" "$dest/$name"
+(cd "$dest" && sha256sum "$name" > "$name.sha256" && sha256sum -c "$name.sha256")
+printf 'Archive créée dans %s/%s\n' "$dest" "$name"

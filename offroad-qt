@@ -1,0 +1,11 @@
+#!/bin/sh
+# Le répertoire courant reste celui de l'appelant pour les fichiers GPX et PDF.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ "${1-}" = --compiler ]; then
+    exec make -C "$root" qt
+fi
+if [ ! -x "$root/qt/build/offroad-qt" ]; then
+    make -C "$root" qt >&2
+fi
+exec "$root/qt/build/offroad-qt" "$@"

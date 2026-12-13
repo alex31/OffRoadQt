@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="Exemple fictif, ne pas utiliser pour naviguer"
+     xmlns="http://www.topografix.com/GPX/1/1" xmlns:osmand="https://osmand.net">
+  <trk>
+    <name>Vallée des moulins · Exemple fictif</name>
+    <trkseg>
+      <trkpt lat="45.00000" lon="2.00000"/>
+      <trkpt lat="45.00460" lon="2.00000"/>
+      <trkpt lat="45.00910" lon="2.00000"/>
+      <trkpt lat="45.00910" lon="2.01800"/>
+      <trkpt lat="45.00910" lon="2.03500"/>
+      <trkpt lat="45.01700" lon="2.03500"/>
+      <trkpt lat="45.02040" lon="2.03020"/>
+      <trkpt lat="45.02300" lon="2.02650"/>
+      <trkpt lat="45.02300" lon="2.01120"/>
+      <trkpt lat="45.02300" lon="1.99240"><name>Belvédère</name></trkpt>
+      <extensions>
+        <osmand:route>
+          <osmand:segment length="3" startTrkptIdx="0" turnType="C" names="0"/>
+          <osmand:segment length="3" startTrkptIdx="2" turnType="TR" names="1,2"/>
+          <osmand:segment length="2" startTrkptIdx="4" turnType="RNDB3" names="3"/>
+          <osmand:segment length="3" startTrkptIdx="5" turnType="KL" names="4"/>
+          <osmand:segment length="3" startTrkptIdx="7" turnType="TL" names="5"/>
+        </osmand:route>
+        <osmand:types>
+          <osmand:type t="name" v="Place du Marché"/>
+          <osmand:type t="ref" v="D 27"/>
+          <osmand:type t="name" v="Route de la Vallée"/>
+          <osmand:type t="name" v="Chemin des Moulins"/>
+          <osmand:type t="name" v="Pont de pierre"/>
+          <osmand:type t="name" v="Route des Crêtes"/>
+        </osmand:types>
+      </extensions>
+    </trkseg>
+  </trk>
+</gpx>

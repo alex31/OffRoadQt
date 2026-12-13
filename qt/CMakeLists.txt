@@ -1,0 +1,42 @@
+cmake_minimum_required(VERSION 3.21)
+project(OffRoadQt VERSION 0.1.0 LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_AUTOMOC ON)
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+find_package(Qt6 6.4 REQUIRED COMPONENTS Core Widgets Concurrent PrintSupport Network Xml OpenGL OpenGLWidgets)
+find_package(OpenGL REQUIRED COMPONENTS OpenGL EGL)
+find_package(ZLIB REQUIRED)
+add_compile_options(-Wall -Wextra -Wpedantic)
+add_library(offroad-core STATIC obf.cpp profile.cpp router.cpp elevation.cpp track.cpp gpx.cpp portion.cpp render.cpp trails.cpp directions.cpp)
+target_link_libraries(offroad-core PUBLIC Qt6::Core Qt6::Gui Qt6::Xml)
+add_library(offroad-ui STATIC mapwidget.cpp mapdisplay.cpp maptexture.cpp eglcanvas.cpp trailcontrols.cpp
+    style.cpp chart.cpp roadbook.cpp maps.cpp planner.cpp editor.cpp liveroute.cpp desktop.cpp
+    history.cpp historypanel.cpp)
+target_link_libraries(offroad-ui PUBLIC offroad-core Qt6::Widgets Qt6::Concurrent Qt6::PrintSupport
+    Qt6::Network ZLIB::ZLIB PRIVATE Qt6::OpenGLWidgets Qt6::OpenGL OpenGL::OpenGL OpenGL::EGL)
+qt_add_resources(offroad-ui images PREFIX "/" FILES "offroad.svg")
+add_executable(offroad-qt main.cpp)
+target_link_libraries(offroad-qt PRIVATE offroad-ui)
+qt_add_resources(offroad-core profiles
+    PREFIX "/"
+    BASE "../resources/routing"
+    FILES "../resources/routing/routing.xml")
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Qt6 6.4 REQUIRED COMPONENTS Test)
+    add_executable(offroad-tests tests.cpp)
+    add_dependencies(offroad-tests offroad-qt)
+    target_link_libraries(offroad-tests PRIVATE offroad-ui Qt6::Test)
+    target_compile_definitions(offroad-tests PRIVATE TEST_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")
+    add_test(NAME terrain-qt COMMAND offroad-tests)
+    set_tests_properties(terrain-qt PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 180)
+    add_executable(offroad-testtexture testtexture.cpp)
+    target_link_libraries(offroad-testtexture PRIVATE offroad-ui OpenGL::OpenGL OpenGL::EGL)
+    add_test(NAME texture-opengl COMMAND offroad-testtexture)
+    set_tests_properties(texture-opengl PROPERTIES TIMEOUT 30)
+endif()
