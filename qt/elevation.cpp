@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "elevation.h"
+#include "terrain.h"
 #include <map>
 
 namespace offroad {
@@ -106,17 +107,36 @@ class Samples {
 };
 } // namespace
 
-ElevationProfile elevationProfile(const Track &track, const Atlas *maps, const Stop &cancel) {
+ElevationProfile elevationProfile(const Track &track, const Atlas *maps, const Stop &cancel,
+                                  const QString &terrainPath, bool preferTerrain) {
+    TerrainSampler terrain(terrainPath);
     ElevationProfile result;
     result.heights.reserve(track.points.size());
+    if (!terrainPath.isEmpty())
+        result.terrainStep.resize(track.points.size());
     Samples samples;
     const bool lookUp = maps && !track.airLine && maps->routable();
     for (size_t i = 0; i < track.points.size(); ++i) {
         if (i % 512 == 0 && cancel && cancel())
             return {};
         const auto &p = track.points[i];
-        result.heights.push_back(p.height);
-        if (lookUp && !std::isfinite(p.height))
+        double h = p.height;
+        if (p.terrainStep && std::isfinite(h)) {
+            if (result.terrainStep.empty())
+                result.terrainStep.resize(track.points.size());
+            result.terrainStep[i] = p.terrainStep;
+        }
+        if (!terrainPath.isEmpty() && (!std::isfinite(h) || preferTerrain)) {
+            auto sample = terrain.sample(p.geo);
+            if (sample.step) {
+                result.terrainStep[i] = quint8(sample.step);
+                h = sample.height;
+            }
+        }
+        if (result.resolution(i))
+            ++result.fromTerrain;
+        result.heights.push_back(h);
+        if (lookUp && !std::isfinite(h))
             samples.add(p.geo, i);
     }
     if (lookUp) {
@@ -144,6 +164,8 @@ ElevationProfile elevationProfile(const Track &track, const Atlas *maps, const S
         }
         const auto &p = track.points[i];
         if (!std::isfinite(p.height))
+            ++result.completable;
+        if (!std::isfinite(p.height) || result.resolution(i))
             ++result.estimated;
         if (!result.available())
             result.minimum = result.maximum = height;

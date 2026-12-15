@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "planner.h"
+#include "basemenu.h"
+#include "circuit.h"
+#include "comparison.h"
+#include "editdesk.h"
 #include "historypanel.h"
 #include "maps.h"
+#include "project.h"
 #include "roadbook.h"
+#include "search.h"
 #include "style.h"
+#include "terrain.h"
+#include "tracepanel.h"
 #include "trailcontrols.h"
 #include <QActionGroup>
 #include <QCloseEvent>
+#include <QComboBox>
 #include <QDateTime>
 #include <QDialog>
 #include <QDir>
@@ -26,6 +35,7 @@
 #include <QScreen>
 #include <QScrollBar>
 #include <QShortcut>
+#include <QStackedWidget>
 #include <QStyledItemDelegate>
 #include <QtConcurrentRun>
 
@@ -58,7 +68,7 @@ QString vehicleIcon(const QString &mode) {
         return "bike";
     if (mode == "enduro" || mode == "motorcycle")
         return "motor";
-    if (mode == "pedestrian")
+    if (mobileProfile(mode) == "pedestrian")
         return "walk";
     return mode;
 }
@@ -125,17 +135,23 @@ class CueDelegate final : public QStyledItemDelegate {
 };
 } // namespace
 
-Planner::Planner(Maps atlas, bool saveSettings)
+Planner::Planner(Maps atlas, bool saveSettings, bool readRoutingProfiles, QString directory)
     : maps(std::move(atlas)), remember(saveSettings),
       settings(QSettings::IniFormat, QSettings::UserScope, "OffRoadQt", "planner") {
+    if (directory.isEmpty())
+        directory =
+            maps->files.empty() ? settings.value("directory").toString() : maps->files.front()->directory;
+    mapDirectory = directory.isEmpty() ? QDir::homePath() + "/.OffRoad/maps" : QDir(directory).absolutePath();
     setWindowTitle("OffRoad — Itinéraires hors ligne");
     setAcceptDrops(true);
     setMinimumSize(900, 600);
     auto screen = QGuiApplication::primaryScreen()->availableSize();
-    resize(std::clamp(screen.width() - 80, 940, 1440), std::clamp(screen.height() - 90, 640, 930));
+    resize(std::max(940, screen.width() - 80), std::max(640, screen.height() - 90));
     auto *root = new QWidget;
     root->setObjectName("panel");
-    setCentralWidget(root);
+    pages = new QStackedWidget;
+    pages->addWidget(root);
+    setCentralWidget(pages);
     auto *layout = new QVBoxLayout(root);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
@@ -144,10 +160,14 @@ Planner::Planner(Maps atlas, bool saveSettings)
     layout->addWidget(line());
     body = row(0);
     layout->addLayout(body, 1);
-    auto *canvas = new QVBoxLayout;
-    canvas->setContentsMargins(0, 0, 0, 0);
-    canvas->setSpacing(0);
+    graphSplit = new QSplitter(Qt::Vertical);
+    graphSplit->setObjectName("profileSplitter");
+    graphSplit->setChildrenCollapsible(false);
+    graphSplit->setHandleWidth(5);
+    graphSplit->setStyleSheet("QSplitter::handle{background:" + theme().edge +
+                              ";} QSplitter::handle:hover{background:" + theme().brand + ";}");
     map = new MapWidget;
+    baseMenu = new BaseMapMenu(*map, remember);
     historyPanel = new HistoryPanel(root);
     connect(historyButton, &QPushButton::clicked, this, &Planner::openHistory);
     connect(historyPanel, &HistoryPanel::dismissed, this, &Planner::openHistory);
@@ -160,9 +180,27 @@ Planner::Planner(Maps atlas, bool saveSettings)
             toggleEdit();
     });
     chart = new Chart;
-    canvas->addWidget(map, 1);
-    canvas->addWidget(chart);
+    chart->useTerrain(remember ? settings.value("terrainDirectory", defaultTerrainPath()).toString()
+                               : defaultTerrainPath());
+    mapPanes = new QSplitter(Qt::Horizontal);
+    mapPanes->setObjectName("mapPanes");
+    mapPanes->setChildrenCollapsible(false);
+    mapPanes->setHandleWidth(5);
+    mapPanes->addWidget(map);
+    graphSplit->addWidget(mapPanes);
+    graphSplit->addWidget(chart);
+    graphSplit->setStretchFactor(0, 1);
+    map->setMinimumHeight(190);
+    connect(graphSplit, &QSplitter::splitterMoved, this, [this] {
+        if (height() > 0 && chart->isVisible())
+            graphFraction = std::clamp(chart->height() / double(height()), .10, .48);
+    });
     panel = side();
+    tracePanel = new TracePanel(*this, root);
+    comparisonPanel = new ComparisonPanel(*this, root);
+    layout->addWidget(comparisonPanel);
+    layout->insertWidget(2, tracePanel->desk->toolbar());
+    connect(traceButton, &QPushButton::clicked, tracePanel, &TracePanel::open);
     connect(chart, &Chart::profileChanged, this, [this] {
         const auto &profile = chart->profile();
         QString text = "—";
@@ -175,16 +213,48 @@ Planner::Planner(Maps atlas, bool saveSettings)
         }
         ascent->setText(text);
         QString detail = "Somme brute des montées.";
-        if (profile.estimated)
+        if (profile.fromTerrain)
+            detail += QString(" %1 points sur le MNT IGN.").arg(profile.fromTerrain);
+        if (profile.estimated > profile.fromTerrain)
             detail += " ≈ Altitudes complétées d’après les chemins de la carte.";
         if (profile.partial())
             detail += " * Altitudes partielles.";
         ascent->setToolTip(detail);
+        colorTrace();
     });
     body->addWidget(panel);
+    body->addWidget(tracePanel);
     body->addWidget(line(true));
-    body->addLayout(canvas, 1);
-    body->addWidget(historyPanel);
+    body->addWidget(graphSplit, 1);
+    rightDock = new QScrollArea;
+    rightDock->setObjectName("editDock");
+    rightDock->setWidgetResizable(true);
+    rightDock->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    rightDock->setFrameShape(QFrame::NoFrame);
+    auto *stack = new QWidget;
+    stack->setObjectName("panel");
+    rightDock->setWidget(stack);
+    auto *rightLayout = new QVBoxLayout(stack);
+    rightLayout->setSizeConstraint(QLayout::SetMinimumSize);
+    rightLayout->setContentsMargins(0, 0, 0, 0);
+    rightLayout->setSpacing(0);
+    rightLayout->addWidget(tracePanel->desk->inspector());
+    trailPanel = new TrailPanel(stack);
+    rightLayout->addWidget(trailPanel);
+    connect(trailPanel, &TrailPanel::profileSelected, this, [this](const QString &name) {
+        if (!working && !live && !tracePanel->proposal) {
+            selectMode(name, false);
+            map->setFocus();
+        }
+    });
+    connect(trailPanel, &TrailPanel::rulesChanged, this,
+            [this] { setTrailRules(trailPanel->mode(), trailPanel->value()); });
+    connect(trailPanel, &TrailPanel::recalculate, this, &Planner::recalculateTrack);
+    rightLayout->addWidget(historyPanel, 1);
+    rightSpace = new QWidget;
+    rightLayout->addWidget(rightSpace, 1);
+    body->addWidget(rightDock);
+    rightDock->hide();
     suggestions = new QListWidget(root);
     suggestions->setObjectName("suggestions");
     suggestions->setStyleSheet("QListWidget {border:1px solid " + theme().edge +
@@ -194,37 +264,44 @@ Planner::Planner(Maps atlas, bool saveSettings)
     suggestions->setFocusPolicy(Qt::NoFocus);
     suggestions->hide();
     floating(suggestions);
+    picker = new PlacePicker(*this, layout);
     search->installEventFilter(this);
     typing.setSingleShot(true);
     typing.setInterval(165);
     connect(search, &QLineEdit::textEdited, this, [this] {
+        picker->cancelQuery();
         suggestions->hide();
         typing.start();
     });
-    connect(&typing, &QTimer::timeout, this, &Planner::showMatches);
+    connect(&typing, &QTimer::timeout, this, [this] { picker->local(); });
     connect(suggestions, &QListWidget::itemClicked, this,
-            [this](auto *item) { choose(suggestions->row(item)); });
+            [this](auto *item) { picker->choose(suggestions->row(item)); });
     map->setMaps(maps);
     if (remember) {
+        graphFraction = std::clamp(settings.value("profileFraction", .19).toDouble(), .10, .48);
         if (settings.contains("geometry"))
             restoreGeometry(settings.value("geometry").toByteArray());
+        else if (screen.width() >= 1550 && screen.height() >= 1000)
+            setWindowState(windowState() | Qt::WindowMaximized);
         auto mode = settings.value("mode").toString();
         if (modes.contains(mode))
             plan.options.mode = mode;
         plan.options.avoidFords = settings.value("fords", false).toBool();
         map->setTrails(settings.value("trails", true).toBool());
         map->setTrailScale(trailScale(settings.value("trailScale").toString()));
-        for (const auto &name : modes) {
-            const auto key = "chemins/" + name;
-            if (settings.contains(key))
-                trailRules.insert(name, TrailRules::load(settings.value(key).toStringList()));
-        }
         if (auto g = parseCoord(settings.value("center").toString()))
             map->locate(*g, settings.value("zoom", 14).toDouble());
         for (auto &s : settings.value("favourites").toStringList())
             if (auto g = parseCoord(s.section('|', 0, 0)))
                 favourites.push_back({*g, s.section('|', 1)});
     }
+    if (remember || readRoutingProfiles)
+        for (const auto &name : modes) {
+            const auto key = "chemins/" + name;
+            if (settings.contains(key))
+                trailRules.insert(name, TrailRules::load(settings.value(key).toStringList()));
+        }
+    connect(map, &MapWidget::exclusionMenu, this, &Planner::offerExclusion);
     connect(map, &MapWidget::pullStarted, this, &Planner::startDrag);
     connect(map, &MapWidget::pullTarget, this, [this](Geo p, bool release) {
         if (live)
@@ -255,9 +332,23 @@ Planner::Planner(Maps atlas, bool saveSettings)
     });
     connect(map, &MapWidget::removed, this, &Planner::remove);
     connect(chart, &Chart::hoverPoint, this, [this](int i) { map->showPoint(i); });
+    connect(chart, &Chart::rangePoint, this, [this](int i) {
+        if (tracePanel->active() || tracePanel->unifiedPointer())
+            tracePanel->selectOnChart(i, true);
+        else
+            emit chart->selectedPoint(i);
+    });
+    connect(chart, &Chart::rangeSelected, this, [this](int a, int b) {
+        if (tracePanel->active() || tracePanel->unifiedPointer())
+            tracePanel->selectRange(a, b, false);
+    });
     connect(chart, &Chart::selectedPoint, this, [this](int i) {
         if (!result)
             return;
+        if (tracePanel->active() || tracePanel->unifiedPointer()) {
+            tracePanel->selectOnChart(i);
+            return;
+        }
         if (selection) {
             setBoundary(i, armed >= 0 ? armed : selection->start < 0 ? 0 : 1);
             return;
@@ -287,7 +378,7 @@ Planner::Planner(Maps atlas, bool saveSettings)
         if (!response.track) {
             auto message = response.error;
             if ((selection ? portionOptions : plan.options).paths != TrailRules{})
-                message += " Vérifiez aussi Options → Chemins autorisés.";
+                message += " Vérifiez aussi les catégories dans Chemins autorisés.";
             warn(message);
             return;
         }
@@ -304,6 +395,8 @@ Planner::Planner(Maps atlas, bool saveSettings)
             retained = retained || modified;
             detached = false;
             showTrack(response.track);
+            if (plan.loop)
+                map->flash("Boucle fermée · aucun tronçon repris");
             changes.record(snapshot(), HistoryEntry::CalculationResult,
                            (recalculated ? "Recalcul complet · " : "Calcul · ") +
                                modeLabel(plan.options.mode),
@@ -324,15 +417,23 @@ Planner::~Planner() {
     cancelDrag();
     if (stop)
         *stop = true;
+    search->removeEventFilter(this);
+    map->removeEventFilter(tracePanel);
+    tracePanel->cancelRemoval();
+    tracePanel->list->removeEventFilter(tracePanel);
+    tracePanel->list->viewport()->removeEventFilter(tracePanel);
+    qApp->disconnect(tracePanel->desk);
+    if (hintStop)
+        *hintStop = true;
 }
 void Planner::closeEvent(QCloseEvent *event) {
     cancelDrag();
-    if (!confirmClose()) {
+    if (useProject ? !projectPrompt(true) : !confirmClose()) {
         event->ignore();
         return;
     }
     auto other = changes.otherUnsaved();
-    if (!other.isEmpty() &&
+    if (!useProject && !other.isEmpty() &&
         QMessageBox::question(
             this, "Autres parcours modifiés",
             "Ces parcours contiennent des modifications non exportées.\n" + other.join("\n") +
@@ -342,7 +443,8 @@ void Planner::closeEvent(QCloseEvent *event) {
         return;
     }
     if (remember) {
-        settings.setValue("geometry", saveGeometry());
+        settings.setValue("geometry", map->isMapOnly() ? workspace.geometry : saveGeometry());
+        settings.setValue("profileFraction", graphFraction);
         settings.setValue("mode", plan.options.mode);
         settings.setValue("fords", plan.options.avoidFords);
         settings.setValue("center", unproject(map->view().center).text(7));
@@ -377,12 +479,13 @@ QWidget *Planner::header() {
     search->setObjectName("search");
     search->setFont(typeface(14));
     search->setPlaceholderText("Lieu ou coordonnées");
-    search->setToolTip("Lieu, adresse (10 rue de Metz, Toulouse) ou latitude, longitude · Ctrl+K");
+    search->setToolTip(
+        "Ctrl+K · Lieu, adresse ou latitude, longitude\nMaj+Entrée · Monde via Photon / OpenStreetMap");
     search->addAction(icon("search", theme().muted), QLineEdit::LeadingPosition);
     search->setClearButtonEnabled(true);
     search->setMaxLength(160);
     search->setFixedHeight(40);
-    search->setMinimumWidth(178);
+    search->setMinimumWidth(215);
     search->setMaximumWidth(440);
     layout->addWidget(search, 2);
     auto *stars = button({}, "star", "tool", "Favoris");
@@ -391,6 +494,10 @@ QWidget *Planner::header() {
     layout->addWidget(stars);
     layout->addStretch(1);
     auto *open = button(" Ouvrir", "open", "plain", "Ouvrir un GPX · Ctrl+O");
+    traceButton =
+        button(" Détails", "pencil", "plain", "Afficher ou replier les détails du parcours · Ctrl+T");
+    traceButton->setObjectName("traceTools");
+    traceButton->setCheckable(true);
     historyButton = button(" Historique", "history", "plain", "Historique de la session · Ctrl+H");
     historyButton->setObjectName("history");
     historyButton->setCheckable(true);
@@ -399,12 +506,60 @@ QWidget *Planner::header() {
     save->setObjectName("save");
     book = button(" Roadbook", "book", "primary", "Roadbook, PDF et impression · Ctrl+B");
     book->setObjectName("book");
+    projects = button("Projet ▾", {}, "plain", "Projets, variantes et chemins exclus");
+    projects->setObjectName("projects");
+    compareButton = button(" Comparer", "layers", "plain", "Parcours et variantes · F10");
+    compareButton->setCheckable(true);
+    compareButton->setObjectName("showComparison");
+    terrainButton = button(" Relief", "mountain", "plain", "Modèle de terrain IGN hors ligne · Ctrl+Alt+M");
+    terrainButton->setObjectName("terrainButton");
+    colors = new QComboBox;
+    colors->setObjectName("traceColor");
+    colors->addItems({"Couleur unie", "Pente", "Niveau VTT", "Revêtement", "Accès"});
+    colors->setToolTip("Colorer la trace active · Ctrl+Alt+C pour parcourir les modes");
+    colors->setAccessibleName("Coloration de la trace");
+    colors->setFont(typeface(14, QFont::DemiBold));
+    colors->setFixedWidth(152);
+    colors->setMinimumHeight(36);
+    colors->setStyleSheet(
+        QString("QComboBox{background:%1;color:%2;border:1px solid %3;border-radius:7px;padding:5px 8px;}")
+            .arg(theme().low, theme().text, theme().edge));
+    for (auto *b : {projects, compareButton, terrainButton})
+        b->setVisible(width() >= 1490);
+    colors->setVisible(width() >= 1490);
+    layout->addWidget(projects);
+    layout->addWidget(compareButton);
+    layout->addWidget(terrainButton);
+    layout->addWidget(colors);
+    layout->addWidget(traceButton);
     layout->addWidget(historyButton);
+    connect(projects, &QPushButton::clicked, this, &Planner::showProjects);
+    connect(compareButton, &QPushButton::clicked, this, &Planner::showComparison);
+    connect(terrainButton, &QPushButton::clicked, this, &Planner::openRelief);
+    connect(colors, &QComboBox::currentIndexChanged, this, [this] {
+        if (!updatingProject && map && chart) {
+            colorTrace();
+            if (useProject) {
+                changes.markChanged();
+                updateWorkspace();
+            }
+        }
+    });
     layout->addWidget(open);
     layout->addWidget(save);
     layout->addWidget(book);
+    fullScreenButton =
+        button({}, "fullScreen", "tool", "Plein écran · F11\nCarte seule · Maj+F11 ou Maj+clic");
+    fullScreenButton->setObjectName("fullScreen");
+    layout->addWidget(fullScreenButton);
+    connect(fullScreenButton, &QPushButton::clicked, this, [this] {
+        if (QGuiApplication::keyboardModifiers().testFlag(Qt::ShiftModifier))
+            toggleMapOnly();
+        else
+            toggleFullScreen();
+    });
     connect(open, &QPushButton::clicked, this, &Planner::chooseFile);
-    connect(save, &QPushButton::clicked, this, &Planner::exportFile);
+    connect(save, &QPushButton::clicked, this, [this] { exportFile(); });
     connect(book, &QPushButton::clicked, this, [this] {
         if (result) {
             syncHistory();
@@ -446,15 +601,18 @@ QWidget *Planner::side() {
     lineModes->setContentsMargins(4, 4, 4, 4);
     lineModes->setSpacing(2);
     vtt = button(" VTT", "bike", "mode", "VTT · F6");
-    motor = button(" Enduro", "motor", "mode", "Enduro moto · F7");
+    motor = button(" Moto", "motor", "mode", "Moto · trail et enduro · F7");
+    hiking = button(" Rando", "walk", "mode", "Rando pédestre · Maj+F3");
     other = button("Autres ▾", "", "mode", "Autres profils · F1 à F5");
-    for (auto *b : {vtt, motor, other}) {
+    for (auto *b : {vtt, motor, hiking, other}) {
         b->setCheckable(true);
         b->setFixedHeight(36);
         lineModes->addWidget(b, 1);
     }
     vtt->setObjectName("vtt");
     motor->setObjectName("enduro");
+    hiking->setObjectName("rando");
+    connect(hiking, &QPushButton::clicked, this, [this] { selectMode("rando", true); });
     other->setObjectName("modes");
     connect(vtt, &QPushButton::clicked, this, [this] { selectMode("vtt", true); });
     connect(motor, &QPushButton::clicked, this, [this] { selectMode("enduro", true); });
@@ -479,7 +637,9 @@ QWidget *Planner::side() {
     l->addWidget(waypoints);
     setupEditor(l);
     auto *actions = row();
-    loop = button(" Boucle", "loop", "plain", "Retour au départ · Ctrl+L");
+    loop = button(
+        " Boucle", "loop", "plain",
+        "Boucle sans aller-retour · Ctrl+L · Les carrefours peuvent être communs à plusieurs boucles.");
     loop->setCheckable(true);
     loop->setObjectName("loop");
     adjust = button(" Options", "settings", "plain", "Paramètres du calcul");
@@ -549,13 +709,13 @@ QWidget *Planner::side() {
     l->addWidget(guide, 1);
     l->addWidget(line());
     auto *bottom = row(4);
-    catalogue = button("Cartes", "map", "action", "Cartes hors ligne · Ctrl+G");
+    catalogue = button("Cartes", "map", "action", "Cartes locales et fonds du lieu recherché · Ctrl+G");
     catalogue->setObjectName("maps");
     connect(catalogue, &QPushButton::clicked, this, &Planner::manageMaps);
     bottom->addWidget(catalogue);
     bottom->addStretch();
-    auto *status = label("●   Hors ligne", 12, true, theme().brand);
-    status->setToolTip("La carte et le routage utilisent les fichiers OBF de ce poste.");
+    auto *status = label("●   Calcul local", 12, true, theme().brand);
+    status->setToolTip("Le routage utilise les cartes OBF de ce poste, quel que soit le fond affiché.");
     bottom->addWidget(status);
     bottom->addSpacing(6);
     l->addLayout(bottom);
@@ -610,16 +770,122 @@ QWidget *Planner::emptyState() {
     return box;
 }
 
+void Planner::toggleMapOnly() {
+    if (live || map->gestureInProgress()) {
+        map->flash("Relâchez la souris pour changer de vue.");
+        return;
+    }
+    if (!map->isMapOnly()) {
+        // La page de travail garde ses panneaux, sa sélection et ses
+        // séparateurs. La même carte reste dans la même fenêtre OpenGL.
+        workspace = {windowState(),       saveGeometry(), size(), mapPanes->sizes(),
+                     graphSplit->sizes(), focusWidget(),  {}};
+        typing.stop();
+        suggestions->hide();
+        if (auto *viewer = findChild<QWidget *>("ignViewer");
+            viewer && viewer->isWindow() && viewer->isVisible()) {
+            workspace.viewer = viewer;
+            viewer->hide();
+        }
+        map->setMapOnly(true);
+        tracePanel->pointerBar->hide();
+        pages->addWidget(map);
+        pages->setCurrentWidget(map);
+        if (!isFullScreen())
+            setWindowState(windowState() | Qt::WindowFullScreen);
+        map->setFocus();
+        return;
+    }
+    if (!workspace.windowState.testFlag(Qt::WindowFullScreen))
+        setWindowState(workspace.windowState);
+    pages->removeWidget(map);
+    mapPanes->insertWidget(0, map);
+    map->show();
+    map->setMapOnly(false);
+    restoreMapSplitters();
+    tracePanel->syncPointer();
+    refreshHistory();
+    if (workspace.viewer)
+        workspace.viewer->show();
+    if (workspace.focus && workspace.focus->isVisible() && workspace.focus->isEnabled())
+        workspace.focus->setFocus();
+    else
+        map->setFocus();
+}
+
+void Planner::restoreMapSplitters() {
+    // Sous Wayland la taille demandée peut n'arriver qu'après la
+    // réapparition des volets. Restaurer les pixels une fois cette taille reçue.
+    if (map->isMapOnly() || workspace.size != size())
+        return;
+    graphSplit->setSizes(workspace.profile);
+    mapPanes->setSizes(workspace.panes);
+    workspace.size = {};
+}
+
+void Planner::toggleFullScreen() {
+    if (map->isMapOnly()) {
+        toggleMapOnly();
+        return;
+    }
+    if (isFullScreen()) {
+        if (wasMaximized)
+            showMaximized();
+        else
+            showNormal();
+    } else {
+        wasMaximized = isMaximized();
+        // Conserver l'état maximisé lors de l'entrée en plein écran sous KWin.
+        setWindowState(windowState() | Qt::WindowFullScreen);
+    }
+    fullScreenButton->setIcon(icon(isFullScreen() ? "restoreScreen" : "fullScreen"));
+    fullScreenButton->setToolTip(
+        QString(isFullScreen() ? "Quitter le plein écran · F11" : "Plein écran · F11") +
+        "\nCarte seule · Maj+F11 ou Maj+clic");
+}
 void Planner::shortcuts() {
     auto key = [&](QKeySequence sequence, auto action) {
         auto *k = new QShortcut(sequence, this);
         connect(k, &QShortcut::activated, this, action);
+        return k;
     };
-    key(QKeySequence::Open, [this] { chooseFile(); });
+    // Une commande qui demande un panneau doit pouvoir lui donner le focus.
+    auto panelKey = [&](QKeySequence sequence, auto action) {
+        key(sequence, [this, action] {
+            if (map->isMapOnly())
+                toggleMapOnly();
+            if (!map->isMapOnly())
+                action();
+        });
+    };
+    panelKey(QKeySequence::Open, [this] { chooseFile(); });
+    key(QKeySequence("Shift+F8"), [this] { workshopGuide(); });
+    panelKey(QKeySequence("F10"), [this] { showComparison(comparisonPanel->isHidden()); });
+    panelKey(QKeySequence("Ctrl+Alt+O"), [this] { chooseOverlay(); });
+    panelKey(QKeySequence("Ctrl+Shift+D"), [this] { addVariant(); });
+    key(QKeySequence("Ctrl+Alt+P"), [this] { writeProject(); });
+    panelKey(QKeySequence("Ctrl+Shift+P"), [this] { chooseProject(); });
+    panelKey(QKeySequence("Ctrl+Alt+R"), [this] { recalculateTrack(); });
+    key(QKeySequence("Ctrl+Alt+M"), [this] { openRelief(); });
+    key(QKeySequence("Ctrl+Alt+C"),
+        [this] { colors->setCurrentIndex((colors->currentIndex() + 1) % colors->count()); });
+    key(QKeySequence("Ctrl+Alt+B"), [this] { manageExclusions(); });
+    key(QKeySequence("Shift+F"), [this] {
+        if (!live)
+            map->fitOverlays();
+    });
     key(QKeySequence::Save, [this] { save->click(); });
+    key(QKeySequence("Ctrl+Shift+S"), [this] {
+        if (save->isEnabled())
+            exportFile(true);
+    });
     key(QKeySequence::Print, [this] { book->click(); });
     key(QKeySequence::Quit, [this] { close(); });
-    key(QKeySequence("Ctrl+H"), [this] { openHistory(); });
+    key(QKeySequence(Qt::Key_F11), [this] { toggleFullScreen(); })->setAutoRepeat(false);
+    key(QKeySequence("Shift+F11"), [this] { toggleMapOnly(); })->setAutoRepeat(false);
+    key(QKeySequence("Shift+A"), [this] { map->toggleTraceOpacity(); })->setAutoRepeat(false);
+    panelKey(QKeySequence("Ctrl+H"), [this] { openHistory(); });
+    panelKey(QKeySequence("Ctrl+T"), [this] { traceButton->click(); });
     key(QKeySequence::Undo, [this] {
         if (live)
             cancelDrag();
@@ -628,13 +894,23 @@ void Planner::shortcuts() {
     });
     key(QKeySequence("Ctrl+Shift+Z"), [this] { forward->click(); });
     key(QKeySequence("Ctrl+Y"), [this] { forward->click(); });
-    key(QKeySequence("Ctrl+E"), [this] { toggleEdit(); });
+    panelKey(QKeySequence("Ctrl+E"), [this] { toggleEdit(); });
     key(QKeySequence(Qt::Key_Escape), [this] {
         if (live) {
             cancelDrag();
             return;
         }
+        if (map->isMapOnly()) {
+            toggleMapOnly();
+            return;
+        }
+        if (map->selectingRectangle()) {
+            map->cancelPointDrag();
+            return;
+        }
         if (map->closeLegend())
+            return;
+        if ((tracePanel->active() || tracePanel->unifiedPointer()) && tracePanel->escape())
             return;
         if (historyPanel->isVisible()) {
             openHistory();
@@ -646,23 +922,46 @@ void Planner::shortcuts() {
             map->setFocus();
         } else if (selection)
             toggleEdit();
-    });
-    key(QKeySequence::Find, [this] { focusSearch(); });
-    key(QKeySequence("Ctrl+K"), [this] { focusSearch(); });
+    })->setAutoRepeat(false);
+    panelKey(QKeySequence::Find, [this] { focusSearch(); });
+    panelKey(QKeySequence("Ctrl+K"), [this] { focusSearch(); });
     key(QKeySequence("Ctrl+G"), [this] { manageMaps(); });
-    key(QKeySequence("Ctrl+L"), [this] { toggleLoop(); });
-    key(QKeySequence("Ctrl+Shift+L"), [this] {
+    panelKey(QKeySequence("Ctrl+Alt+F"), [this] {
+        if (!live)
+            baseMenu->showMenu();
+    });
+    key(QKeySequence("F12"), [this] {
+        if (!live)
+            baseMenu->previous();
+    });
+    key(QKeySequence("Ctrl+L"), [this] {
+        if (!tracePanel->active())
+            toggleLoop();
+    });
+    panelKey(QKeySequence("Ctrl+Shift+L"), [this] {
         if (!live)
             map->toggleLegend();
     });
     key(QKeySequence("Ctrl+B"), [this] { book->click(); });
-    key(QKeySequence("Ctrl+Return"), [this] { go->click(); });
+    key(QKeySequence("Ctrl+Return"), [this] {
+        if (tracePanel->active())
+            tracePanel->confirmAction();
+        else
+            go->click();
+    });
     key(QKeySequence("F"), [this] {
         if (!live)
             map->fit();
     });
-    for (int i = 0; i < modes.size(); ++i)
-        key(QKeySequence(int(Qt::Key_F1) + i), [this, i] { selectMode(modes[i], true); });
+    key(QKeySequence("Shift+F3"), [this] { selectMode("rando", true); });
+    for (int i = 0; i < 7; ++i)
+        key(QKeySequence(int(Qt::Key_F1) + i), [this, i] {
+            // F2 est réservé aux propriétés dans l'éditeur de points.
+            if (i == 1 && tracePanel->desktop)
+                tracePanel->editDetails();
+            else
+                selectMode(modes[i], true);
+        });
 }
 void Planner::setPlan(Plan draft) {
     syncHistory();
@@ -739,6 +1038,10 @@ void Planner::change(Plan p) {
     updateButtons();
 }
 void Planner::selectMode(QString mode, bool run) {
+    if (tracePanel->active()) {
+        tracePanel->planMode(mode);
+        return;
+    }
     cancelDrag();
     Plan d = plan;
     if (selection)
@@ -748,7 +1051,7 @@ void Planner::selectMode(QString mode, bool run) {
     d.options.mode = mode;
     if (mode == "vtt" || mode == "enduro")
         d.options.avoidUnpaved = false;
-    if (mode != "bicycle" && mode != "pedestrian")
+    if (mode != "bicycle" && mobileProfile(mode) != "pedestrian")
         d.options.avoidStairs = false;
     if (mode != "car" && mode != "motorcycle" && mode != "truck") {
         d.options.avoidTolls = false;
@@ -766,6 +1069,10 @@ void Planner::selectMode(QString mode, bool run) {
             calculate();
         return;
     }
+    // Le sélecteur du volet prépare le prochain calcul, sans effacer
+    // un parcours déjà calculé, même si celui-ci ne vient pas d’un GPX.
+    if (!run && result && !retained && d != plan)
+        retained = true;
     if (d != plan)
         change(std::move(d));
     else
@@ -773,7 +1080,7 @@ void Planner::selectMode(QString mode, bool run) {
     if (run && !retained && plan.points.size() >= 2)
         calculate();
     else if (retained && !detached)
-        toggleEdit();
+        map->flash(modeLabel(mode) + " · Recalculer toute la trace pour adapter le parcours");
 }
 void Planner::toggleLoop() {
     if (selection)
@@ -868,9 +1175,18 @@ void Planner::updateRows() {
         l->setContentsMargins(1, 1, 1, 1);
         l->setSpacing(6);
         w->setFixedHeight(47);
-        auto *badge = label(letter, 12, true, "white");
+        // Une fois le parcours tracé, réserver A et B aux limites de la
+        // sélection. Les identifiants des champs du plan restent stables.
+        auto symbol = letter;
+        if (result && !result->airLine && !detached && width() >= 1500 && height() >= 980) {
+            symbol = letter == "A" ? "D" : letter == "B" ? "F" : "P" + letter;
+            if (symbol.startsWith("P"))
+                color = QColor("#006b58");
+        }
+        auto *badge = label(symbol, symbol.size() > 2 ? 10 : 12, true, "white");
+        badge->setToolTip(text);
         badge->setAlignment(Qt::AlignCenter);
-        badge->setFixedSize(25, 25);
+        badge->setFixedSize(std::max(25, badge->fontMetrics().horizontalAdvance(symbol) + 5), 25);
         badge->setStyleSheet("color:white; border-radius:12px;background:" + color.name() + ";");
         l->addWidget(badge);
         bool has = i >= 0;
@@ -918,17 +1234,12 @@ void Planner::updateRows() {
 }
 
 void Planner::refresh() {
-    // Les autorisations sont une préférence du profil, indépendante du GPX
-    // ouvert et de l’historique des modifications de sa géométrie.
-    auto applyRules = [this](Options &o) {
-        if (auto i = trailRules.constFind(o.mode); i != trailRules.cend())
-            o.paths = i.value();
-    };
-    applyRules(plan.options);
+    applyRoutingRules(plan.options);
     if (selection) {
         auto paths = portionOptions.paths;
-        applyRules(portionOptions);
-        if (proposal.track && paths != portionOptions.paths) {
+        auto exclusions = portionOptions.avoidedWays;
+        applyRoutingRules(portionOptions);
+        if (proposal.track && (paths != portionOptions.paths || exclusions != portionOptions.avoidedWays)) {
             // Un brouillon peut avoir été suspendu pendant le changement
             // des autorisations, éventuellement depuis un autre parcours.
             proposal = {};
@@ -936,6 +1247,8 @@ void Planner::refresh() {
         }
     }
     updateEditor();
+    if (map->traceStyle().mode == TraceColor::Access)
+        colorTrace();
     if (!selection) {
         map->setPlan(plan.coordinates(), plan.loop, plan.arrivalFirst);
         updateRows();
@@ -973,16 +1286,26 @@ void Planner::refresh() {
 }
 void Planner::updateButtons() {
     const auto &o = selection ? portionOptions : plan.options;
-    map->setTrailRules(o.paths);
-    bool bike = o.mode == "vtt", moto = o.mode == "enduro";
+    updateTrailPanel();
+    bool bike = o.mode == "vtt", moto = o.mode == "enduro", hike = o.mode == "rando";
     vtt->setChecked(bike);
     motor->setChecked(moto);
     vtt->setIcon(icon("bike", bike ? theme().brand : theme().muted));
     motor->setIcon(icon("motor", moto ? theme().brand : theme().muted));
-    other->setChecked(!bike && !moto);
-    other->setText((bike || moto ? QString("Autres") : modeLabel(o.mode)) + " ▾");
+    hiking->setChecked(hike);
+    hiking->setIcon(icon("walk", hike ? theme().brand : theme().muted));
+    other->setChecked(!bike && !moto && !hike);
+    other->setText((bike || moto || hike     ? QString("Autres")
+                    : o.mode == "motorcycle" ? QString("Route")
+                    : o.mode == "truck"      ? QString("PL")
+                                             : modeLabel(o.mode)) +
+                   " ▾");
     bool localUndo = selection && (working || !previousSelections.empty() || bool(proposal.track));
     bool localRedo = selection && !nextSelections.empty();
+    if (tracePanel && tracePanel->active()) {
+        localUndo |= tracePanel->canStep(true);
+        localRedo |= tracePanel->canStep(false);
+    }
     bool resumeOnly = !selection && !changes.canMove(true) && changes.current().draft;
     back->setEnabled(live || localUndo || changes.canMove(true) || resumeOnly);
     forward->setEnabled(!live && (localRedo || changes.canMove(false)));
@@ -1003,7 +1326,7 @@ void Planner::updateButtons() {
     go->setEnabled(working || (selection ? selection->complete() : plan.points.size() >= 2));
     go->setText(working     ? " Arrêter le calcul"
                 : selection ? " Recalculer la portion"
-                : retained  ? " Recalculer tout"
+                : retained  ? " Recalculer les étapes"
                 : result    ? " Recalculer"
                             : " Calculer l’itinéraire");
     go->setToolTip(selection ? "Proposer un détour entre les bornes · Ctrl+Entrée"
@@ -1012,36 +1335,76 @@ void Planner::updateButtons() {
     save->setEnabled(result && !selection && !detached && !live);
     book->setEnabled(result && !selection && !detached && !live);
     map->allowPull(canDragTrace());
+    traceButton->setEnabled(!working && !live);
+    updateWorkspace();
+    if (tracePanel) {
+        tracePanel->sync();
+        if (tracePanel->active() && tracePanel->pendingEdit()) {
+            save->setEnabled(false);
+            book->setEnabled(false);
+        }
+    }
     if (live) {
         go->setEnabled(false);
         applyEdit->setEnabled(false);
     } else
         applyEdit->setEnabled(true);
 }
-void Planner::chooseTrailRules() {
-    if (working || live) {
-        map->flash("Terminez le calcul avant de modifier les chemins autorisés.");
+void Planner::applyRoutingRules(Options &o) const {
+    // Une seule source de vérité par activité, indépendante de la géométrie
+    // et des options présentes dans une ancienne étape d'historique.
+    o.paths = trailRules.value(o.mode);
+    o.avoidedWays.clear();
+    for (const auto &item : blocked)
+        o.avoidedWays.insert(item.id);
+}
+void Planner::updateTrailPanel() {
+    if (!trailPanel || !tracePanel || !map)
+        return;
+    auto active =
+        tracePanel->active() ? tracePanel->routingOptions() : (selection ? portionOptions : plan.options);
+    applyRoutingRules(active);
+    map->setTrailRules(active.paths);
+    bool available = !working && !live && !tracePanel->proposal;
+    trailPanel->display(active.mode, active.paths, available,
+                        result && result->length() >= 1. && !detached && !selection);
+}
+void Planner::setTrailRules(const QString &mode, const TrailRules &rules) {
+    if (!modes.contains(mode) || working || live || tracePanel->proposal) {
+        updateTrailPanel();
         return;
     }
-    const auto &active = selection ? portionOptions : plan.options;
-    auto mode = active.mode;
-    auto rules = active.paths;
-    if (!editTrailRules(this, mode, map->view().scale, rules))
+    if (trailRules.value(mode) == rules)
         return;
     trailRules.insert(mode, rules);
+    if (useProject)
+        changes.markChanged();
     if (remember) {
-        auto key = "chemins/" + mode;
-        if (rules == TrailRules{})
-            settings.remove(key);
-        else
-            settings.setValue(key, rules.save());
+        settings.setValue("chemins/" + mode, rules.save());
+        settings.sync();
     }
-    if (selection) {
+    if (selection && portionOptions.mode == mode) {
         nextSelections.clear();
         invalidatePreview();
     }
     refresh();
-    map->flash(modeLabel(mode) + " · Enregistré");
+    map->flash(modeLabel(mode) + " · Choix enregistré pour les prochains calculs");
+}
+void Planner::chooseTrailRules() {
+    if (trailPanel && trailPanel->isVisible()) {
+        trailPanel->reveal(map->view().scale);
+        rightDock->ensureWidgetVisible(trailPanel, 0, 6);
+        return;
+    }
+    if (working || live || tracePanel->proposal) {
+        map->flash("Terminez le calcul ou l’aperçu avant de changer les chemins autorisés.");
+        return;
+    }
+    const auto active =
+        tracePanel->active() ? tracePanel->routingOptions() : (selection ? portionOptions : plan.options);
+    auto rules = active.paths;
+    if (editTrailRules(this, active.mode, map->view().scale, rules))
+        setTrailRules(active.mode, rules);
 }
 
 void Planner::settingMenu() {
@@ -1080,7 +1443,7 @@ void Planner::settingMenu() {
     option("Éviter les ferries", &Options::avoidFerries);
     if (o.mode != "vtt" && o.mode != "enduro")
         option("Éviter les voies non revêtues", &Options::avoidUnpaved);
-    if (o.mode == "bicycle" || o.mode == "pedestrian")
+    if (o.mode == "bicycle" || mobileProfile(o.mode) == "pedestrian")
         option("Éviter les escaliers", &Options::avoidStairs);
     if (o.mode == "car" || o.mode == "motorcycle" || o.mode == "truck") {
         option("Éviter les autoroutes", &Options::avoidMotorways);
@@ -1090,7 +1453,7 @@ void Planner::settingMenu() {
     auto *paths = m->addAction(icon("layers"), "Chemins autorisés…", this, &Planner::chooseTrailRules);
     paths->setObjectName("trailRulesAction");
     paths->setEnabled(!working && !live);
-    auto *drag = m->addAction("Recalculer en glissant la trace hors édition");
+    auto *drag = m->addAction("Autoriser les glissements sur la trace");
     drag->setObjectName("directDrag");
     drag->setCheckable(true);
     drag->setChecked(directDrag);
@@ -1143,15 +1506,20 @@ void Planner::calculate() {
     problem.clear();
     notice->hide();
     updateButtons();
-    worker.setFuture(QtConcurrent::run([atlas = maps, points = plan.coordinates(true), options = plan.options,
-                                        flag = stop]() -> Calculation {
-        try {
-            auto t = route(*atlas, points, options, [flag] { return flag->load(); });
-            return {std::make_shared<const Track>(std::move(t)), {}};
-        } catch (const std::exception &e) {
-            return {{}, QString::fromUtf8(e.what())};
-        }
-    }));
+    worker.setFuture(
+        QtConcurrent::run([atlas = maps, previous = result, points = plan.coordinates(), closed = plan.loop,
+                           options = plan.options, flag = stop]() -> Calculation {
+            try {
+                auto cancel = [flag] { return flag->load(); };
+                auto t = closed ? routeLoop(atlas, points, options, cancel)
+                                : route(*atlas, points, options, cancel);
+                if (previous)
+                    t = retainTrackDetails(*previous, std::move(t));
+                return {std::make_shared<const Track>(std::move(t)), {}};
+            } catch (const std::exception &e) {
+                return {{}, QString::fromUtf8(e.what())};
+            }
+        }));
 }
 void Planner::warn(QString error) {
     problem = error;
@@ -1164,19 +1532,27 @@ void Planner::warn(QString error) {
     }
     emit failed(error);
 }
+void Planner::useBaseMap(LocalMapPtr source) {
+    baseMenu->activate(std::move(source), false);
+}
 void Planner::fit() {
     map->fit();
 }
 void Planner::openTrack(Track t, QString file) {
+    picker->reset();
     syncHistory();
     replacePlan({});
     sourceFile = std::move(file);
+    if (!sourceFile.isEmpty() && QFileInfo::exists(sourceFile))
+        protectedFiles.insert(QFileInfo(sourceFile).canonicalFilePath());
     retained = !t.airLine;
     plan = tracePlan(t);
     auto label = sourceFile.isEmpty() ? t.name : QFileInfo(sourceFile).fileName();
     showTrack(std::make_shared<const Track>(std::move(t)));
     changes.open(snapshot(), label);
+    colorTrace();
     updateButtons();
+    map->setFocus();
 }
 void Planner::showTrack(Journey t, bool reframe) {
     result = std::move(t);
@@ -1207,7 +1583,7 @@ void Planner::showTrack(Journey t, bool reframe) {
     }
     refresh();
     if (reframe)
-        QTimer::singleShot(0, this, &Planner::fit);
+        map->fitAfterLayout();
 }
 void Planner::jump(int row) {
     if (!result || row < 0 || row >= int(result->cues.size()))
@@ -1217,6 +1593,9 @@ void Planner::jump(int row) {
     chart->highlight(i);
 }
 void Planner::focusSearch(int index) {
+    picker->cancelQuery();
+    typing.stop();
+    suggestions->hide();
     edit = index;
     search->setPlaceholderText(index == -1 ? "Lieu ou coordonnées" : "Chercher ou cliquer sur la carte");
     search->clear();
@@ -1224,63 +1603,16 @@ void Planner::focusSearch(int index) {
     if (index != -1)
         map->flash("Recherchez le point ou placez-le sur la carte.");
 }
-void Planner::showMatches() {
-    typing.stop();
-    suggestions->clear();
-    matches.clear();
-    auto text = search->text().trimmed();
-    if (text.size() < 2 || !search->hasFocus()) {
-        suggestions->hide();
-        return;
-    }
-    if (auto g = parseCoord(text))
-        matches.push_back({g->text(6), "Coordonnées", project(*g), 0});
-    else {
-        try {
-            matches = maps->find(text, map->view().center, 8);
-        } catch (const std::exception &e) {
-            warn(QString::fromUtf8(e.what()));
-            return;
-        }
-    }
-    for (auto &m : matches) {
-        auto *item =
-            new QListWidgetItem(icon("pin", theme().brand), m.name + "   ·   " + m.region, suggestions);
-        item->setToolTip(unproject(m.xy).text());
-    }
-    if (matches.empty()) {
-        auto *none = new QListWidgetItem("Aucun résultat dans les cartes locales", suggestions);
-        none->setFlags(Qt::NoItemFlags);
-    } else
-        suggestions->setCurrentRow(0);
-    auto pos = search->mapTo(centralWidget(), QPoint(0, search->height() + 4));
-    suggestions->setGeometry(pos.x(), pos.y(), std::max(340, search->width()),
-                             suggestions->count() * 35 + 16);
-    suggestions->show();
-    suggestions->raise();
-}
-void Planner::choose(int i) {
-    if (i < 0 || i >= int(matches.size()))
-        return;
-    auto match = matches[i];
-    Geo g = unproject(match.xy);
-    suggestions->hide();
-    typing.stop();
-    search->clear();
-    if (edit != -1 && !selection) {
-        add(g, -1, match.name);
-        map->locate(g, 15);
-    } else {
-        map->locate(g, match.rank == 0 ? 15 : 14, true);
-        map->flash("Cliquez sur le repère + pour ajouter " + match.name + ".");
-    }
-    map->setFocus();
-}
 bool Planner::eventFilter(QObject *watched, QEvent *event) {
     if (watched == search) {
         if (event->type() == QEvent::FocusOut) {
             typing.stop();
-            QTimer::singleShot(100, suggestions, &QWidget::hide);
+            QTimer::singleShot(100, this, [this] {
+                if (!search->hasFocus()) {
+                    picker->cancelQuery();
+                    suggestions->hide();
+                }
+            });
         }
         if (event->type() == QEvent::KeyPress) {
             auto *key = static_cast<QKeyEvent *>(event);
@@ -1301,17 +1633,29 @@ bool Planner::eventFilter(QObject *watched, QEvent *event) {
             }
             if (k == Qt::Key_Down || k == Qt::Key_Up) {
                 if (!suggestions->isVisible())
-                    showMatches();
-                else if (suggestions->count())
-                    suggestions->setCurrentRow(
-                        std::clamp(suggestions->currentRow() + (k == Qt::Key_Down ? 1 : -1), 0,
-                                   suggestions->count() - 1));
+                    picker->local();
+                else {
+                    int step = k == Qt::Key_Down ? 1 : -1;
+                    for (int i = suggestions->currentRow() + step; i >= 0 && i < suggestions->count();
+                         i += step) {
+                        if (suggestions->item(i)->flags().testFlag(Qt::ItemIsSelectable)) {
+                            suggestions->setCurrentRow(i);
+                            break;
+                        }
+                    }
+                }
                 return true;
             }
             if (k == Qt::Key_Return || k == Qt::Key_Enter) {
+                if (key->isAutoRepeat())
+                    return true;
+                if (key->modifiers().testFlag(Qt::ShiftModifier)) {
+                    picker->worldwide();
+                    return true;
+                }
                 if (!suggestions->isVisible())
-                    showMatches();
-                choose(suggestions->currentRow());
+                    picker->local();
+                picker->choose(suggestions->currentRow());
                 return true;
             }
         }
@@ -1320,14 +1664,30 @@ bool Planner::eventFilter(QObject *watched, QEvent *event) {
 }
 void Planner::resizeEvent(QResizeEvent *e) {
     QMainWindow::resizeEvent(e);
-    if (!guide)
+    if (!guide || map->isMapOnly())
         return;
     suggestions->hide();
     guide->setVisible(!result && problem.isEmpty());
-    chart->setFixedHeight(std::clamp(height() / 5, 132, 184));
+    if (height() >= 980) {
+        chart->setMinimumHeight(128);
+        chart->setMaximumHeight(height() / 2);
+        graphSplit->setSizes(
+            {height() - qRound(height() * graphFraction) - 72, qRound(height() * graphFraction)});
+    } else
+        chart->setFixedHeight(std::clamp(height() / 5, 132, 184));
     bool compact = height() < 725;
-    historyButton->setText(width() >= 1060 ? " Historique" : "");
-    historyButton->setFixedWidth(width() >= 1060 ? 123 : 36);
+    const bool wide = width() >= 1110;
+    fullScreenButton->setVisible(wide);
+    for (auto *b : {projects, compareButton, terrainButton})
+        b->setVisible(width() >= 1490);
+    colors->setVisible(width() >= 1490);
+    if (comparisonPanel)
+        comparisonPanel->setFixedHeight(std::clamp(height() / 6, 165, 310));
+    search->setMinimumWidth(width() < 970 ? 108 : width() < 1550 ? 178 : 215);
+    historyButton->setText(wide ? " Historique" : "");
+    historyButton->setFixedWidth(wide ? 123 : 36);
+    traceButton->setText(wide ? " Détails" : "");
+    traceButton->setFixedWidth(wide ? 92 : 36);
     layoutHistory();
     panel->layout()->setSpacing(compact ? 4 : 10);
     panel->layout()->setContentsMargins(19, compact ? 8 : 17, 19, compact ? 5 : 12);
@@ -1339,6 +1699,8 @@ void Planner::resizeEvent(QResizeEvent *e) {
     if ((e->oldSize().height() >= 725) != (height() >= 725) ||
         (e->oldSize().height() >= 825) != (height() >= 825))
         updateRows();
+    if (workspace.size == size())
+        QTimer::singleShot(0, this, &Planner::restoreMapSplitters);
 }
 void Planner::pinFavourite(Geo p) {
     bool ok;
@@ -1357,7 +1719,8 @@ void Planner::placesMenu(QPushButton *origin) {
                  [this] { pinFavourite(unproject(map->view().center)); });
     m->addSeparator();
     for (auto &s : favourites)
-        m->addAction(icon("pin"), s.name, this, [this, s] { map->locate(s.point, 15, true); });
+        m->addAction(icon("pin"), s.name, this,
+                     [this, s] { map->locate(s.point, 15, !tracePanel->place(s.point, s.name)); });
     if (favourites.empty())
         m->addAction("Clic droit sur la carte pour ajouter un lieu")->setEnabled(false);
     else {
@@ -1371,12 +1734,12 @@ void Planner::placesMenu(QPushButton *origin) {
 }
 void Planner::manageMaps() {
     cancelDrag();
-    auto dir = maps->files.empty() ? settings.value("directory").toString() : maps->files.front()->directory;
-    if (dir.isEmpty())
-        dir = QDir::homePath() + "/.OffRoad/maps";
-    auto library = manageLibrary(this, maps, dir);
-    if (library.files != maps) {
+    auto before = maps;
+    auto library = manageLibrary(this, maps, mapDirectory, baseMenu);
+    if (library.files != before && library.files != maps) {
+        picker->reset();
         maps = library.files;
+        mapDirectory = library.directory;
         if (remember)
             settings.setValue("directory", library.directory);
         map->setMaps(maps);
@@ -1390,7 +1753,7 @@ void Planner::manageMaps() {
         refresh();
     }
     if (library.selected >= 0) {
-        auto &m = maps->files.at(library.selected);
+        auto &m = library.files->files.at(library.selected);
         if (m->basemap)
             map->locate({43.63, 2.1}, 8);
         else if (!m->places.empty()) {
@@ -1409,65 +1772,84 @@ void Planner::manageMaps() {
 }
 void Planner::chooseFile() {
     cancelDrag();
-    QString file = QFileDialog::getOpenFileName(this, "Ouvrir une trace", QDir::homePath(),
-                                                "Traces GPX (*.gpx *.GPX *.gpw *.GPW)");
-    if (!file.isEmpty())
-        loadFile(file);
+    auto files = QFileDialog::getOpenFileNames(this, "Ouvrir des traces ou un projet", QDir::homePath(),
+                                               "Traces et projets (*.gpx *.GPX *.gpw *.GPW *.orqt *.ORQT)");
+    try {
+        openFiles(files);
+    } catch (const std::exception &e) {
+        warn(QString::fromUtf8(e.what()));
+        map->flash(problem);
+    }
 }
+namespace {
+QStringList droppedFiles(const QList<QUrl> &urls) {
+    QStringList files;
+    for (const auto &url : urls) {
+        if (!url.isLocalFile())
+            return {};
+        auto file = url.toLocalFile();
+        if (!isGpxFile(file) && !(urls.size() == 1 && isProject(file)))
+            return {};
+        files << file;
+    }
+    return files;
+}
+} // namespace
 void Planner::dragEnterEvent(QDragEnterEvent *e) {
-    auto urls = e->mimeData()->urls();
-    if (e->possibleActions().testFlag(Qt::CopyAction) && urls.size() == 1 && urls.first().isLocalFile() &&
-        isGpxFile(urls.first().toLocalFile())) {
+    if (e->possibleActions().testFlag(Qt::CopyAction) && !droppedFiles(e->mimeData()->urls()).isEmpty()) {
         e->setDropAction(Qt::CopyAction);
         e->accept();
     }
 }
 void Planner::dropEvent(QDropEvent *e) {
-    auto urls = e->mimeData()->urls();
-    if (!e->possibleActions().testFlag(Qt::CopyAction) || urls.size() != 1 || !urls.front().isLocalFile())
+    auto files = droppedFiles(e->mimeData()->urls());
+    if (!e->possibleActions().testFlag(Qt::CopyAction) || files.isEmpty())
         return;
-    auto file = urls.front().toLocalFile();
-    if (!isGpxFile(file))
-        return;
-    loadFile(file);
-    e->setDropAction(Qt::CopyAction);
-    e->accept();
-}
-void Planner::loadFile(const QString &file) {
     try {
-        QFile f(file);
-        if (!f.open(QFile::ReadOnly))
-            throw Error(f.errorString());
-        auto t = importGpx(f.read(32 * 1024 * 1024 + 1));
-        // L'ouverture laisse le parcours précédent disponible dans la
-        // session. La confirmation d'abandon est réservée à la fermeture.
-        bool pending = modified || selection.has_value();
-        openTrack(std::move(t), file);
-        if (pending)
-            map->flash("Parcours précédent conservé dans Historique · Ctrl+H");
-    } catch (const std::exception &e) {
-        warn(QString::fromUtf8(e.what()));
+        openFiles(files, e->modifiers().testFlag(Qt::ControlModifier) || compareButton->isChecked());
+        e->setDropAction(Qt::CopyAction);
+        e->accept();
+    } catch (const std::exception &ex) {
+        warn(QString::fromUtf8(ex.what()));
+        map->flash(problem);
     }
 }
-bool Planner::exportFile() {
+bool Planner::exportFile(bool simplified, const Track *subset) {
     if (!result)
         return false;
-    auto path = QDir::homePath() + "/parcours.gpx";
+    auto path = QDir::homePath() + (simplified ? "/parcours-simple.gpx" : "/parcours.gpx");
     if (!sourceFile.isEmpty()) {
         QFileInfo src(sourceFile);
-        path = src.absolutePath() + "/" + src.completeBaseName() + "-modifie.gpx";
+        path =
+            src.absolutePath() + "/" + src.completeBaseName() + (simplified ? "-simple.gpx" : "-modifie.gpx");
     }
-    auto file =
-        QFileDialog::getSaveFileName(this, "Exporter le parcours GPX", path, "Itinéraire GPX (*.gpx)");
+    if (subset) {
+        QFileInfo src(sourceFile.isEmpty() ? path : sourceFile);
+        path = src.absolutePath() + "/" + src.completeBaseName() + "-troncon.gpx";
+    }
+    auto file = QFileDialog::getSaveFileName(this,
+                                             subset       ? "Exporter la sélection"
+                                             : simplified ? "Exporter la géométrie et les repères"
+                                                          : "Exporter le parcours GPX",
+                                             path, "Itinéraire GPX (*.gpx)");
     if (file.isEmpty())
         return false;
     bool ext = file.endsWith(".gpx", Qt::CaseInsensitive);
     if (!ext)
         file += ".gpx";
     try {
-        if (!sourceFile.isEmpty() && QFileInfo::exists(file) &&
-            QFileInfo(file).canonicalFilePath() == QFileInfo(sourceFile).canonicalFilePath())
+        if (QFileInfo::exists(file) && protectedFiles.contains(QFileInfo(file).canonicalFilePath()))
             throw Error("Le GPX d’origine est protégé. Choisissez un autre nom.");
+        if (subset) {
+            saveGpx(file, *subset, ext);
+            map->flash("Tronçon exporté · " + QFileInfo(file).fileName());
+            return true;
+        }
+        if (simplified) {
+            saveGpx(file, simplifiedTrack(*result), ext);
+            map->flash("GPX simplifié · " + QFileInfo(file).fileName());
+            return true;
+        }
         saveGpx(file, *result, ext);
         modified = false;
         setWindowModified(false);

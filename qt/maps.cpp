@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "maps.h"
+#include "basemenu.h"
 #include "style.h"
+#include "world.h"
 #include <QDateTime>
 #include <QDialog>
 #include <QDir>
@@ -14,8 +16,10 @@
 #include <QNetworkRequest>
 #include <QProgressDialog>
 #include <QScreen>
+#include <QScrollBar>
 #include <QSet>
 #include <QTemporaryFile>
+#include <QTimer>
 #include <QUrlQuery>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
@@ -25,10 +29,7 @@
 namespace offroad {
 namespace {
 void checkName(const QString &name) {
-    if (name == worldMini)
-        return;
-    if (name.startsWith(prefix) && name.endsWith(suffix) &&
-        departments.contains(name.mid(prefix.size(), name.size() - prefix.size() - suffix.size())))
+    if (name == worldMini || regionalMapName(name))
         return;
     throw Error("Nom de carte non pris en charge.");
 }
@@ -70,7 +71,8 @@ Member findMember(QFile &f, const QByteArray &name) {
         if (member == name) {
             Member result{u32(h + 42), u32(h + 16), u32(h + 20), u32(h + 24), u16(h + 10)};
             require(!(u16(h + 8) & 1) && (result.method == 8 || result.method == 0));
-            require(result.size > 0 && result.size <= limit && result.packed > 0 && result.packed <= limit);
+            require(result.size > 0 && result.size <= 2 * limit && result.packed > 0 &&
+                    result.packed <= limit);
             require(f.seek(result.pos));
             QByteArray local = f.read(30);
             auto first = local.constData();
@@ -160,7 +162,8 @@ QUrl downloadUrl(const QString &name) {
     url.setQuery(query);
     return url;
 }
-void installArchive(const QString &zipPath, const QString &dir, const QString &name, const Stop &cancel) {
+void installArchive(const QString &zipPath, const QString &dir, const QString &name, const Stop &cancel,
+                    std::optional<Geo> at) {
     checkName(name);
     QDir folder(dir);
     if (!folder.mkpath("."))
@@ -180,6 +183,8 @@ void installArchive(const QString &zipPath, const QString &dir, const QString &n
         Obf map(temp.fileName());
         if (map.levels.empty() || (name == worldMini ? !map.basemap : map.roads.empty()))
             throw Error("La carte téléchargée ne contient pas les index attendus.");
+        if (at && !map.coverage.expanded(2500. / metresPerUnit(project(*at).y)).contains(project(*at)))
+            throw Error("La carte téléchargée ne correspond pas au lieu demandé.");
     }
     if (cancel && cancel())
         throw Error("Téléchargement annulé.");
@@ -212,7 +217,7 @@ void downloadMaps(QWidget *owner, const QString &directory, const QStringList &n
             throw Error(archive.errorString());
         QNetworkRequest req(downloadUrl(name));
         req.setTransferTimeout(60000);
-        req.setRawHeader("User-Agent", "OffRoadQt/0.1");
+        req.setRawHeader("User-Agent", "OffRoadQt/0.5");
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         QEventLoop loop;
         auto *reply = network.get(req);
@@ -272,15 +277,59 @@ void downloadMaps(QWidget *owner, const QString &directory, const QStringList &n
             throw Error(error);
     }
 }
-Library manageLibrary(QWidget *parent, Maps initial, QString dir) {
+Library manageLibrary(QWidget *parent, Maps initial, QString dir, BaseMapMenu *funds) {
     Library library{initial, dir};
     QDialog d(parent);
-    d.setWindowTitle("Cartes locales");
+    d.setWindowTitle("Cartes et fonds disponibles");
     d.resize(645, std::min(675, parent->screen()->availableSize().height() - 60));
     auto *l = new QVBoxLayout(&d);
     l->setContentsMargins(22, 20, 22, 18);
     l->setSpacing(12);
-    l->addWidget(label("Cartes hors ligne", 22, true));
+    QList<MapChoice> options;
+    if (funds) {
+        d.resize(740, std::min(880, parent->screen()->availableSize().height() - 60));
+        auto *title = label({}, 19, true);
+        title->setTextFormat(Qt::PlainText);
+        title->setText(funds->hasTarget() ? "Fonds pour " + funds->targetName().left(54)
+                                          : QString("Fonds de carte"));
+        l->addWidget(title);
+        auto *near = new QListWidget;
+        near->setObjectName("placeMaps");
+        near->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        auto rebuild = [near, funds, &options] {
+            near->clear();
+            options = funds->choices();
+            for (auto &entry : options) {
+                auto text = entry.text;
+                bool web = entry.type == MapChoice::Scan25 || entry.type == MapChoice::Scan100;
+                if (web)
+                    text += " · cartes.gouv.fr en ligne";
+                bool topo = entry.type == MapChoice::Topographic;
+                auto *row =
+                    new QListWidgetItem(icon(web || topo ? "world" : "map", theme().brand), text, near);
+                row->setSizeHint({300, 31});
+                row->setToolTip(topo ? "Afficher le relief et les courbes de niveau · Internet et clé "
+                                       "personnelle Tracestrack"
+                                : web
+                                    ? "Ouvrir cette zone dans le visualiseur officiel. Le centre de la carte "
+                                      "est transmis."
+                                    : "Double-cliquer pour afficher");
+            }
+            near->setFixedHeight(6 + std::min(8, int(options.size())) * 31);
+        };
+        rebuild();
+        QObject::connect(funds, &BaseMapMenu::choicesChanged, near, rebuild);
+        QObject::connect(near, &QListWidget::itemActivated, &d, [&, near, funds](QListWidgetItem *item) {
+            auto choice = options.at(near->row(item));
+            d.reject();
+            QTimer::singleShot(0, funds, [funds, choice] { funds->select(choice); });
+        });
+        auto *help = label("Double-cliquez sur un fond pour l’afficher. Les cartes OSM assurent le calcul.",
+                           13, false, theme().muted);
+        l->addWidget(near);
+        l->addWidget(help);
+    }
+    l->addWidget(label("Cartes OSM hors ligne", 22, true));
     auto *hint = label({}, 14, false, theme().muted);
     hint->setWordWrap(true);
     l->addWidget(hint);
@@ -295,7 +344,7 @@ Library manageLibrary(QWidget *parent, Maps initial, QString dir) {
     l->addLayout(actions);
     auto *open = button(" Dossier…", "open", "outline", "Choisir un dossier de cartes OBF");
     auto *refresh = button(" Actualiser", "loop", "plain", "Relire le dossier sélectionné");
-    auto *archive = button(" ZIP…", "plus", "plain", "Ajouter un ZIP OsmAnd d’Occitanie");
+    auto *archive = button(" ZIP…", "plus", "plain", "Ajouter un ZIP régional OsmAnd");
     auto *download =
         button(" Télécharger", "export", "outline", "Télécharger les cartes cochées depuis OsmAnd");
     auto *center = button(" Afficher", "locate", "primary");
@@ -347,6 +396,26 @@ Library manageLibrary(QWidget *parent, Maps initial, QString dir) {
         }
         return names;
     };
+    // Une installation lancée depuis la recherche peut finir pendant
+    // l’ouverture du dialogue. Préserver la sélection et les cases cochées.
+    if (funds)
+        QObject::connect(funds, &BaseMapMenu::choicesChanged, &d, [&] {
+            if (library.files != initial || funds->atlas() == initial)
+                return;
+            auto selected = list->currentRow();
+            auto pending = checked();
+            auto scroll = list->verticalScrollBar()->value();
+            initial = library.files = funds->atlas();
+            reload();
+            for (int i = 0; i < list->count(); ++i) {
+                auto *item = list->item(i);
+                if (pending.contains(item->data(Qt::UserRole + 1).toString()))
+                    item->setCheckState(Qt::Checked);
+            }
+            if (selected >= 0 && selected < int(library.files->files.size()))
+                list->setCurrentRow(selected);
+            list->verticalScrollBar()->setValue(scroll);
+        });
     QObject::connect(list, &QListWidget::itemChanged, &d, [&] { download->setEnabled(!checked().empty()); });
     QObject::connect(list, &QListWidget::itemDoubleClicked, &d, [&](QListWidgetItem *item) {
         if (item->data(Qt::UserRole).toInt() >= 0)
@@ -374,7 +443,7 @@ Library manageLibrary(QWidget *parent, Maps initial, QString dir) {
     });
     QObject::connect(refresh, &QPushButton::clicked, &d, [&] { select(library.directory); });
     QObject::connect(archive, &QPushButton::clicked, &d, [&] {
-        auto paths = QFileDialog::getOpenFileNames(&d, "Ajouter des cartes d’Occitanie", QDir::homePath(),
+        auto paths = QFileDialog::getOpenFileNames(&d, "Ajouter des cartes OsmAnd", QDir::homePath(),
                                                    "Cartes OsmAnd (*.obf.zip)");
         if (paths.empty())
             return;

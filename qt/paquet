@@ -8,12 +8,16 @@ mkdir -p "$dest"
 temp=$(mktemp -d "$dest/.offroadqt-XXXXXXXX")
 trap 'rm -rf -- "$temp"' EXIT
 base=$temp/OffRoadQt
-mkdir -p "$base/qt" "$base/resources/routing" "$base/demonstration"
+mkdir -p "$base/qt" "$base/resources/routing" "$base/demonstration/qt"
 install -m 755 qt/build/offroad-qt "$base/offroad-qt"
-install -m 644 qt/*.cpp qt/*.h qt/.clang-format qt/CMakeLists.txt qt/offroad.svg qt/occitanie.tsv qt/README.md qt/COPYING "$base/qt"
+install -m 644 qt/*.cpp qt/*.h qt/.clang-format qt/CMakeLists.txt qt/offroad.svg qt/occitanie.tsv qt/README.md qt/edition.md qt/atelier.md qt/COPYING "$base/qt"
+mkdir -p "$base/qt/vendor"
+cp -R qt/vendor/gpxsee "$base/qt/vendor/"
 install -m 644 resources/routing/routing.xml "$base/resources/routing/"
 install -m 644 resources/LICENSE "$base/resources/"
 install -m 644 exemple.gpx "$base/"
+install -m 644 demonstration/qt/boucle-foix.gpx demonstration/qt/relief-foix.gpx \
+    demonstration/qt/variantes-foix.orqt demonstration/qt/trefle-nimes.gpx "$base/demonstration/qt/"
 for trace in vtt-ariege vtt-ariege-sans-gues enduro-herault toulouse; do
     install -m 644 "demonstration/$trace.gpx" "$base/demonstration/"
 done
@@ -23,6 +27,22 @@ cat > "$base/README.md" <<'NOTE'
 Depuis le dossier extrait, lancer `./offroad-qt`. La fenêtre nécessite OpenGL 3.2 ou supérieur. Pour ajouter le raccourci KDE, conserver ce dossier à son emplacement définitif puis exécuter `./offroad-qt --installer` avec le compte courant.
 
 Les cartes OBF restent dans `~/.OffRoad/maps/`. Pour utiliser un autre dossier ou ajouter les cartes d’Occitanie, ouvrir **Cartes** avec **Ctrl+G**. Le calcul et le rendu fonctionnent sans réseau et sans JVM.
+
+Dans **Lieu ou coordonnées**, saisir un lieu puis utiliser le globe ou **Maj+Entrée** pour le rechercher dans le monde via Photon / OpenStreetMap. Choisir le résultat pour télécharger la carte régionale manquante et la conserver hors ligne. **Cartes** indique les sources couvrant ce lieu. Voir [le guide de recherche et les échanges réseau](qt/README.md#trouver-un-lieu-dans-le-monde).
+
+Le menu **Fond** ou **Ctrl+Alt+F** permet de choisir les archives CartoExploreur ou une carte Garmin IMG. **F12** alterne entre les deux derniers fonds de la carte de travail. Le routage conserve les OBF. Les séries SCAN 25 et SCAN 100 actuelles s’ouvrent dans le visualiseur officiel en ligne.
+
+Le fond **OSM Topographique** utilise une clé personnelle [Tracestrack](https://console.tracestrack.com/) et une connexion Internet. Voir [la procédure de configuration](qt/README.md#utiliser-osm-topographique). Pour la mémorisation dans le trousseau, le binaire compilé avec QtKeychain utilise `libqt6keychain1`. Le paquet de développement facultatif est `qtkeychain-qt6-dev`.
+
+Pour voir un circuit à trois pétales, ouvrez `./offroad-qt demonstration/qt/trefle-nimes.gpx`. Pour créer une boucle, placez le départ et les étapes, puis tapez **Ctrl+L** et **Ctrl+Entrée**. Pour adapter un GPX fermé, utilisez **Ctrl+Alt+R**. Un carrefour peut être partagé par plusieurs boucles. Chaque tronçon du circuit est emprunté une seule fois. La reconstruction nécessite les en-têtes Boost, fournis par `libboost-dev`.
+
+La lecture des CD compressés utilise `libbz2-1.0`. La compilation avec le comparateur intégré nécessite les bibliothèques Qt WebEngine à l’exécution, notamment `libqt6webenginewidgets6` sur Kubuntu. Aucune carte personnelle n’est fournie. L’ensemble incluant le [lecteur IMG de GPXSee](qt/vendor/gpxsee/README.md) est distribué sous [GPL version 3](qt/vendor/gpxsee/COPYING).
+
+Ouvrir `./offroad-qt demonstration/vtt-ariege.gpx` pour essayer [l’éditeur de traces à la souris et au clavier](qt/edition.md). **F11** passe en plein écran, **Maj+F11** bascule entre la carte seule et l’interface, **Maj+A** règle l’opacité de la trace et des pistes à 80 % ou 50 %, **Ctrl+T** déplie les détails et **F8** présente les gestes et les raccourcis.
+
+Pour essayer la nouvelle édition, ouvrez `./offroad-qt demonstration/qt/boucle-foix.gpx`. Tirez le trait, déplacez un losange ou choisissez deux limites avec clic puis **Maj+clic**. Ajustez **Chemins autorisés** à droite pour le profil choisi et appuyez sur **Ctrl+Alt+R** pour adapter toute la trace.
+
+Pour comparer trois variantes d’une boucle VTT, exécuter `./offroad-qt demonstration/qt/variantes-foix.orqt`. **F10** ouvre le tableau de comparaison. **Maj+F8** ouvre le guide hors ligne. Les exercices sur les raccourcis, le relief IGN et les sélections multiples figurent dans [Projets et variantes](qt/atelier.md).
 
 Voir [le guide de prise en main, les dépendances, les limites et la reconstruction](qt/README.md). Les exemples sont des essais sur carte. Ils n’ont pas été reconnus sur le terrain.
 NOTE

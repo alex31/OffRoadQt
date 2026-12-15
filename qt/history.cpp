@@ -4,12 +4,24 @@
 #include <map>
 
 namespace offroad {
+namespace {
+// Les jonctions techniques du GPX peuvent rester nécessaires au guidage
+// mobile alors que l’utilisateur a libéré leur contrainte de parcours.
+std::vector<int> planIndices(const Track &t) {
+    if (t.airLine || t.points.size() < 2)
+        return t.stops;
+    auto ids = routePassages(t);
+    ids.insert(ids.begin(), 0);
+    ids.push_back(int(t.points.size()) - 1);
+    return ids;
+}
+} // namespace
 Plan tracePlan(const Track &track) {
     Plan plan;
     if (modes.contains(track.mode))
         plan.options.mode = track.mode;
-    if (track.stops.size() <= 128) {
-        for (auto i : track.stops)
+    if (auto ids = planIndices(track); ids.size() <= 128) {
+        for (auto i : ids)
             plan.points.push_back({track.points.at(i).geo, track.annotations.value(i)});
         if (plan.points.size() > 2 && distance(plan.points.front().point, plan.points.back().point) < 2) {
             plan.loop = true;
@@ -55,18 +67,54 @@ Snapshot afterDetour(const Snapshot &before, const Portion &part, Journey update
     applyNotes(out, saved);
     if (!before.detached) {
         QMap<int, Destination> fixed;
-        for (size_t i = 0; i < before.plan.points.size() && i < old.stops.size(); ++i) {
-            int n = mapped(old.stops[i]);
+        auto oldIndices = planIndices(old), newIndices = planIndices(*out.track);
+        for (size_t i = 0; i < before.plan.points.size() && i < oldIndices.size(); ++i) {
+            int n = mapped(oldIndices[i]);
             if (n >= 0)
                 fixed[n] = before.plan.points[i];
         }
         for (size_t i = 0; i < out.plan.points.size(); ++i) {
-            auto it = fixed.constFind(out.track->stops[i]);
+            auto it = fixed.constFind(newIndices[i]);
             if (it != fixed.cend())
                 out.plan.points[i] = it.value();
         }
     }
     return out;
+}
+
+Snapshot afterTraceChange(const Snapshot &old, Journey track, const std::vector<int> &mapping) {
+    auto &trip = old.track;
+    Snapshot next;
+    next.track = track;
+    next.plan = tracePlan(*track);
+    next.plan.options = old.plan.options;
+    next.retained = next.modified = true;
+    next.source = old.source;
+    auto mapped = [&](int i) { return i >= 0 && i < int(mapping.size()) ? mapping[i] : -1; };
+    if (trip) {
+        auto &t = *track;
+        QMap<int, QString> saved;
+        for (int i = 0; i < old.notes.size() && i < int(trip->cues.size()); ++i) {
+            int n = mapped(trip->cues[i].point);
+            if (n >= 0 && !old.notes[i].isEmpty())
+                saved[n] = old.notes[i];
+        }
+        if (!saved.empty()) {
+            next.notes.resize(t.cues.size());
+            for (int i = 0; i < next.notes.size(); ++i)
+                next.notes[i] = saved.value(t.cues[i].point);
+        }
+        auto previous = planIndices(*trip), current = planIndices(t);
+        for (size_t i = 0; i < previous.size() && i < old.plan.points.size(); ++i) {
+            int n = mapped(previous[i]);
+            if (n < 0 || trip->points[previous[i]].geo != t.points[n].geo)
+                continue;
+            auto where = std::find(current.begin(), current.end(), n);
+            if (size_t(where - current.begin()) < next.plan.points.size())
+                next.plan.points[where - current.begin()] = old.plan.points[i];
+        }
+    }
+    return next;
 }
 
 namespace {
@@ -93,8 +141,33 @@ Edges outputOf(const TraceEdit &edit) {
 }
 
 bool global(const HistoryEntry &e) {
-    return e.kind == HistoryEntry::PlanChange || e.kind == HistoryEntry::CalculationResult ||
-           e.kind == HistoryEntry::Clear;
+    return e.kind == HistoryEntry::Structure || e.kind == HistoryEntry::PlanChange ||
+           e.kind == HistoryEntry::CalculationResult || e.kind == HistoryEntry::Clear;
+}
+bool freeMark(TraceCommand::Type type) {
+    using C = TraceCommand;
+    return type == C::AddMark || type == C::ChangeMark || type == C::MoveMark || type == C::RemoveMark;
+}
+
+void assignMarks(HistoryEntry &step, const HistoryEntry *previous) {
+    auto count = step.state.track ? step.state.track->marks.size() : 0;
+    step.markIds = previous ? previous->markIds : std::vector<WaypointId>{};
+    if (step.kind == HistoryEntry::Mark && step.action) {
+        if (step.markTarget) {
+            auto where = std::find(step.markIds.begin(), step.markIds.end(), *step.markTarget);
+            if (where == step.markIds.end())
+                throw Error("Le repère à modifier est introuvable.");
+            if (step.action->type == TraceCommand::RemoveMark)
+                step.markIds.erase(where);
+            else
+                *where = {step.id, 0};
+        }
+    } else if (count != step.markIds.size() ||
+               (step.action && (step.action->type == TraceCommand::SortMarks ||
+                                step.action->type == TraceCommand::GroupMarks)))
+        step.markIds.clear();
+    while (step.markIds.size() < count)
+        step.markIds.emplace_back(step.id, int(step.markIds.size()));
 }
 
 // Une modification isolée d'une étape peut être rejouée. Une inversion,
@@ -169,7 +242,9 @@ void applyPoint(HistoryEntry &step, const HistoryEntry &previous) {
 
 void assignWaypoints(HistoryEntry &step, const HistoryEntry *previous) {
     auto count = step.state.plan.points.size();
-    if (previous && (step.kind == HistoryEntry::Notes || step.kind == HistoryEntry::Settings)) {
+    assignMarks(step, previous);
+    if (previous && (step.kind == HistoryEntry::Notes || step.kind == HistoryEntry::Settings ||
+                     step.kind == HistoryEntry::Mark)) {
         step.waypoints = previous->waypoints;
         return;
     }
@@ -179,7 +254,7 @@ void assignWaypoints(HistoryEntry &step, const HistoryEntry *previous) {
     }
     std::map<int, WaypointId> retained;
     if (step.patch && previous && !previous->state.detached && previous->state.track) {
-        const auto &stops = previous->state.track->stops;
+        const auto stops = planIndices(*previous->state.track);
         const auto &edit = *step.patch;
         for (size_t i = 0; i < stops.size() && i < previous->waypoints.size(); ++i) {
             if (stops[i] <= edit.part.start)
@@ -190,9 +265,10 @@ void assignWaypoints(HistoryEntry &step, const HistoryEntry *previous) {
     }
     step.waypoints.clear();
     int created = 0;
+    auto current = step.patch && step.state.track ? planIndices(*step.state.track) : std::vector<int>{};
     for (size_t i = 0; i < count; ++i) {
-        if (step.patch && i < step.state.track->stops.size()) {
-            auto it = retained.find(step.state.track->stops[i]);
+        if (i < current.size()) {
+            auto it = retained.find(current[i]);
             if (it != retained.end()) {
                 step.waypoints.push_back(it->second);
                 continue;
@@ -207,6 +283,18 @@ void assignWaypoints(HistoryEntry &step, const HistoryEntry *previous) {
 std::vector<int> dependencies(const Entries &entries, const HistoryEntry &change) {
     if (change.kind == HistoryEntry::Clear)
         return {};
+    if (change.kind == HistoryEntry::Mark) {
+        if (change.markTarget && change.markTarget->first > 0)
+            return {change.markTarget->first};
+        for (int i = int(entries.size()) - 1; i > 0; --i) {
+            const auto &step = entries[i];
+            if (step.kind == HistoryEntry::CalculationResult ||
+                (step.kind == HistoryEntry::Structure && !entries[i - 1].state.track &&
+                 !entries[i - 1].derivedTrack))
+                return {step.id};
+        }
+        return {};
+    }
     std::vector<int> parents;
     QSet<int> covered;
     Edges range = change.patch ? inputOf(*change.patch) : Edges{};
@@ -214,6 +302,10 @@ std::vector<int> dependencies(const Entries &entries, const HistoryEntry &change
     for (auto it = entries.rbegin(); it != entries.rend() && it->id != 0; ++it) {
         const auto &old = *it;
         bool required = global(change) || global(old);
+        if (old.kind == HistoryEntry::Mark && change.kind == HistoryEntry::Structure && change.action &&
+            change.action->type != TraceCommand::GroupMarks &&
+            change.action->type != TraceCommand::SortMarks && change.action->type != TraceCommand::ClearMarks)
+            required = false;
         if (change.waypoint && change.waypoint->target.first == old.id)
             required = true;
         if (change.patch && old.waypoint && entries.back().state.detached)
@@ -256,6 +348,10 @@ std::vector<int> dependencies(const Entries &entries, const HistoryEntry &change
 }
 
 QString spanLabel(const Track &track, const TraceEdit &edit) {
+    if (edit.command) {
+        int i = int(edit.part.start) + edit.command->point;
+        return QString("Nº %1 · %2").arg(i + 1).arg(km(track.points.at(i).metres));
+    }
     auto from = tracePoint(track, edit.part.start).metres;
     auto to = tracePoint(track, edit.part.finish).metres;
     auto delta = edit.detour->length() - (to - from);
@@ -297,8 +393,21 @@ void checkCanceled(const Stop &cancel) {
         throw Error("Modification de l’historique annulée.");
 }
 
-Journey merge(const Track &base, const TraceEdit &edit, const Stop &cancel) {
+Journey merge(const Track &base, const TraceEdit &edit, const Stop &cancel,
+              std::vector<int> *mapping = nullptr) {
     checkCanceled(cancel);
+    if (edit.command) {
+        TraceCommand cmd = *edit.command;
+        cmd.point += int(edit.part.start);
+        if (cmd.target >= 0)
+            cmd.target += int(edit.part.start);
+        auto result = editTrack(base, cmd, cancel);
+        if (int(result.track.points.size()) - int(base.points.size()) != edit.shift)
+            throw Error("Le nombre de points du tronçon a changé.");
+        if (mapping)
+            *mapping = std::move(result.oldToNew);
+        return std::make_shared<const Track>(std::move(result.track));
+    }
     const auto range = checkedPortion(base, edit.part);
     auto patch = *edit.detour;
     // La translation d'un indice fractionnaire peut modifier le dernier
@@ -328,9 +437,25 @@ void replay(HistoryEntry &step, const HistoryEntry &previous, const Stop &cancel
         throw Error("La trace nécessaire à cette modification n’est plus disponible.");
     if (step.patch) {
         const auto &edit = *step.patch;
-        auto track = merge(*before.track, edit, cancel);
+        std::vector<int> mapping;
+        auto track = merge(*before.track, edit, cancel, &mapping);
         step.detail = spanLabel(*before.track, edit);
-        step.state = afterDetour(before, edit.part, std::move(track), edit.shift, step.state.plan.options);
+        step.state = edit.command ? afterTraceChange(before, std::move(track), mapping)
+                                  : afterDetour(before, edit.part, std::move(track), edit.shift,
+                                                step.state.plan.options);
+    } else if (step.action && before.track) {
+        auto cmd = *step.action;
+        if (step.markTarget) {
+            auto where = std::find(previous.markIds.begin(), previous.markIds.end(), *step.markTarget);
+            if (where == previous.markIds.end())
+                throw Error("Le repère à reprendre n’existe plus.");
+            cmd.point = int(where - previous.markIds.begin());
+        }
+        auto result = editTrack(*before.track, cmd, cancel);
+        step.state =
+            afterTraceChange(before, std::make_shared<const Track>(std::move(result.track)), result.oldToNew);
+    } else if (global(step)) {
+        throw Error("Cette opération modifie le parcours complet. La trace reste intacte.");
     } else if (!step.waypoint) {
         const auto settings = step.state.plan.options;
         step.state = before;
@@ -342,6 +467,7 @@ void replay(HistoryEntry &step, const HistoryEntry &previous, const Stop &cancel
     assignWaypoints(step, &previous);
     describeTrack(step, previous);
     step.draft.reset();
+    step.cursor.reset();
 }
 
 // Une ancienne géométrie peut être libérée sans perdre la commande. Le
@@ -373,6 +499,7 @@ EditHistory::EditHistory(qsizetype cacheBytes) : cacheLimit(cacheBytes) {
     open({}, "Nouveau parcours");
 }
 void EditHistory::open(Snapshot state, const QString &name) {
+    ++version;
     Document next;
     next.name = name;
     HistoryEntry root;
@@ -382,13 +509,53 @@ void EditHistory::open(Snapshot state, const QString &name) {
     assignWaypoints(root, nullptr);
     next.line.steps.push_back(std::move(root));
     if (!documents.empty() && entries().size() == 1 && !current().state.track &&
-        current().state.plan.points.empty() && !canMove(true))
+        current().state.plan.points.empty() && !canMove(true) &&
+        (!current().cursor || current().cursor->pending.empty()))
         doc() = std::move(next);
     else {
         documents.push_back(std::move(next));
         active = int(documents.size()) - 1;
     }
     compact();
+}
+void EditHistory::setDisplay(int index, DocumentView view) {
+    auto &state = documents.at(index).display;
+    if (state != view) {
+        state = view;
+        ++version;
+    }
+}
+void EditHistory::renameDocument(int index, QString name) {
+    if (name.trimmed().isEmpty())
+        throw Error("Indiquez un nom de parcours.");
+    documents.at(index).name = name.trimmed();
+    ++version;
+}
+Journey EditHistory::documentTrack(int index, const Stop &stop) {
+    auto &line = documents.at(index).line;
+    ensure(line.steps, line.cursor, stop);
+    return line.steps.at(line.cursor).state.track;
+}
+bool EditHistory::modifiedDocument(int index) const {
+    const auto &line = documents.at(index).line;
+    return line.steps.at(line.cursor).state.modified;
+}
+void EditHistory::duplicate(QString name) {
+    Document copy = doc();
+    doc().display.visible = true;
+    copy.name = std::move(name);
+    copy.display = {true, true, 0};
+    documents.push_back(std::move(copy));
+    active = documentCount() - 1;
+    ++version;
+}
+void EditHistory::closeDocument(int index) {
+    if (index == active || index < 0 || index >= documentCount())
+        throw Error("Activez un autre parcours avant de retirer celui-ci.");
+    documents.erase(documents.begin() + index);
+    if (active > index)
+        --active;
+    ++version;
 }
 QStringList EditHistory::names() const {
     QStringList names;
@@ -438,12 +605,13 @@ void EditHistory::compact() {
     suspended(doc());
     for (auto &other : documents)
         if (&other != &doc()) {
-            visit(other.line, false);
+            visit(other.line, other.display.visible);
             suspended(other);
         }
 }
 
 void EditHistory::append(HistoryEntry entry) {
+    ++version;
     auto &d = doc();
     auto &line = d.line;
     line.steps.resize(line.cursor + 1);
@@ -491,6 +659,58 @@ void EditHistory::recordDetour(Snapshot state, TraceEdit edit, bool dragged) {
     step.state = std::move(state);
     append(std::move(step));
 }
+void EditHistory::recordChange(Snapshot state, const QString &title, QString detail,
+                               std::shared_ptr<const TraceCommand> command, std::optional<TraceEdit> patch) {
+    using C = TraceCommand;
+    HistoryEntry entry;
+    entry.kind = HistoryEntry::Structure;
+    entry.state = std::move(state);
+    entry.title = title;
+    entry.detail = std::move(detail);
+    const auto &initial = current().state.track;
+    if (command && initial) {
+        auto &cmd = *command;
+        if (freeMark(cmd.type)) {
+            entry.kind = HistoryEntry::Mark;
+            if (cmd.type != C::AddMark)
+                entry.markTarget = current().markIds.at(cmd.point);
+            entry.action = command;
+        } else if (cmd.type == C::InsertBefore || cmd.type == C::InsertAfter || cmd.type == C::Move ||
+                   cmd.type == C::PointDetails || cmd.type == C::ImposePassage ||
+                   cmd.type == C::ReleasePassage || cmd.type == C::Reorder || cmd.type == C::Remove ||
+                   (cmd.type == C::Filter && cmd.target >= 0)) {
+            auto part = partAt(*initial, cmd.point);
+            int begin = std::min(cmd.point, cmd.target < 0 ? cmd.point : cmd.target);
+            int end = std::max(cmd.point, cmd.target);
+            auto twin = [&](int i) {
+                return i > part.first && initial->points[i].geo == initial->points[i - 1].geo;
+            };
+            if (twin(begin))
+                --begin;
+            if (end < part.last && twin(end + 1))
+                ++end;
+            begin = std::max(part.first, begin - 1);
+            end = std::min(part.last, end + 1);
+            int shift = int(entry.state.track->points.size()) - int(initial->points.size());
+            if (end - begin + shift <= 0) {
+                begin = std::max(part.first, begin - 1);
+                end = std::min(part.last, end + 1);
+            }
+            auto relative = std::make_shared<C>(cmd);
+            relative->point -= begin;
+            if (relative->target >= 0)
+                relative->target -= begin;
+            patch = TraceEdit{{double(begin), double(end), {}}, {}, shift, relative};
+        } else
+            entry.action = command;
+    }
+    if (patch) {
+        entry.kind = HistoryEntry::Local;
+        entry.patch = std::move(patch);
+        entry.detail = spanLabel(*initial, *entry.patch);
+    }
+    append(std::move(entry));
+}
 bool EditHistory::isRemoval(bool back) const {
     const auto &stack = back ? doc().removed : doc().restored;
     return !stack.empty() && stack.back().at == cursor();
@@ -516,6 +736,7 @@ void EditHistory::move(bool back, const Stop &cancel) {
     if (!canMove(back))
         return;
     if (isRemoval(back)) {
+        ++version;
         auto &from = back ? doc().removed : doc().restored;
         auto &to = back ? doc().restored : doc().removed;
         auto &other = from.back().other;
@@ -531,6 +752,8 @@ void EditHistory::jump(int row, const Stop &cancel) {
     if (row < 0 || row >= int(entries().size()))
         return;
     ensure(doc().line.steps, row, cancel);
+    if (doc().line.cursor != row)
+        ++version;
     doc().line.cursor = row;
     compact();
 }
@@ -556,7 +779,8 @@ std::optional<Portion> EditHistory::visiblePart(int row) const {
     int from = int(std::ceil(edit.part.start)), to = int(std::floor(edit.part.finish)) + edit.shift;
     for (int i = row + 1; i <= cursor(); ++i) {
         const auto &step = entries()[i];
-        if (step.kind == HistoryEntry::CalculationResult || step.kind == HistoryEntry::Clear)
+        if (step.kind == HistoryEntry::Structure || step.kind == HistoryEntry::CalculationResult ||
+            step.kind == HistoryEntry::Clear)
             return {};
         if (!step.patch)
             continue;
@@ -616,6 +840,7 @@ void EditHistory::erase(int row, const Stop &cancel) {
     }
     ensure(steps, next.cursor, cancel);
     checkCanceled(cancel);
+    ++version;
     doc().removed.push_back({std::move(doc().line), next.cursor});
     doc().line = std::move(next);
     doc().restored.clear();

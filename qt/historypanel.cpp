@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "historypanel.h"
+#include "comparison.h"
 #include "planner.h"
 #include "style.h"
+#include "tracepanel.h"
+#include "trailcontrols.h"
 #include <QComboBox>
 #include <QHeaderView>
 #include <QMessageBox>
@@ -71,7 +74,6 @@ HistoryPanel::HistoryPanel(QWidget *owner) : QFrame(owner) {
     hide();
     setObjectName("historyPanel");
     setAttribute(Qt::WA_NoMousePropagation);
-    setFixedWidth(358);
     setCursor(Qt::ArrowCursor);
     const auto &c = theme();
     setStyleSheet(QString("QFrame#historyPanel{background:%1;border-left:1px solid %2;}"
@@ -120,7 +122,7 @@ HistoryPanel::HistoryPanel(QWidget *owner) : QFrame(owner) {
     tree->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     tree->setSelectionMode(QAbstractItemView::SingleSelection);
     tree->setItemDelegate(new EntryDelegate(tree));
-    tree->setMinimumHeight(65);
+    tree->setMinimumHeight(106);
     layout->addWidget(tree, 1);
     locate = button(" Voir sur la carte", "fit", "action", "Cadrer la portion sélectionnée");
     locate->setObjectName("historyLocate");
@@ -312,12 +314,27 @@ void Planner::refreshHistory() {
 }
 void Planner::layoutHistory() {
     bool narrow = width() < 1260;
+    bool desktop = traceButton->isChecked() && width() >= 1500 && height() >= 980;
+    tracePanel->setDesktop(desktop);
     bool open = !historyPanel->isHidden();
-    if (open && narrow != (body->indexOf(historyPanel) == 0)) {
-        body->removeWidget(historyPanel);
-        body->insertWidget(narrow ? 0 : -1, historyPanel);
+    if (narrow != (body->indexOf(rightDock) == 0)) {
+        body->removeWidget(rightDock);
+        body->insertWidget(narrow ? 0 : -1, rightDock);
     }
-    panel->setVisible(!open || !narrow);
+    int rightWidth = width() >= 1500 ? std::clamp(width() / 6, 358, 480) : 358;
+    rightDock->setFixedWidth(rightWidth);
+    rightSpace->setVisible(!open);
+    const int available = height() - 69 - (desktop ? 562 : 0) - (open ? 350 : 0) -
+                          (comparisonPanel && !comparisonPanel->isHidden() ? comparisonPanel->height() : 0);
+    trailPanel->fitAvailableSpace(available);
+    const bool showTrails = width() >= 1500 && height() >= 980;
+    trailPanel->setVisible(showTrails);
+    rightDock->setVisible(open || desktop || showTrails);
+    bool visible = !open || !narrow;
+    panel->setVisible(visible && !traceButton->isChecked());
+    tracePanel->setVisible(visible && traceButton->isChecked());
+    tracePanel->sync();
+    refreshHistory();
 }
 void Planner::showHistoryPart(int row, bool fit) {
     if (selection || live || !result || result != changes.current().state.track) {
@@ -332,9 +349,12 @@ void Planner::showHistoryPart(int row, bool fit) {
         chart->range();
 }
 void Planner::openHistory() {
+    tracePanel->automaticHistory = false;
     bool open = historyPanel->isHidden();
     historyButton->setChecked(open);
     if (open) {
+        if (tracePanel->active() && width() < 1260)
+            tracePanel->open(false);
         suggestions->hide();
         historyPanel->show();
         layoutHistory();

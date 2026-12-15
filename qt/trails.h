@@ -9,7 +9,7 @@ namespace offroad {
 // Les identifiants OSM servent aussi de clés stables dans les préférences.
 // Une échelle est affichée à la fois, mais les filtres se cumulent.
 enum class TrailScale { Tracks, Mtb, Smoothness, Hiking, Count };
-enum class TrailUse { General, Exception, Excluded };
+enum class TrailUse { General, Excluded };
 struct TrailClass {
     const char *value, *code, *title, *description;
     QRgb color;
@@ -42,8 +42,8 @@ class TrailRules {
     TrailUse use(const TrailGrades &grades) const;
     TrailUse use(const Tags &tags) const { return use(TrailGrades(tags)); }
     QString reviewLabel(const Tags &tags) const;
-    TrailRules forPointedClass(const TrailGrades &grades) const;
-    TrailRules forDrag() const;
+    int excludedCount(TrailScale scale) const;
+    int excludedCount() const;
     QStringList save() const;
     static TrailRules load(const QStringList &entries);
 };

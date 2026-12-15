@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "portion.h"
-#include <QDomDocument>
+#include "gpxdom.h"
 #include <QSet>
 
 namespace offroad {
+using namespace gpxdom;
 namespace {
 QString gapDescription(double gap) {
     return std::isfinite(gap) ? QString("à %1 m").arg(qCeil(gap)) : "à plus de 1 km";
@@ -38,15 +39,16 @@ Point tracePoint(const Track &t, double at) {
 }
 
 std::optional<double> nearestPoint(const Track &t, Geo g, double radius, double after,
-                                   const std::vector<XY> *projected) {
+                                   const std::vector<XY> *projected, int first, int last) {
     auto p = project(g);
     double best = radius;
     std::optional<double> hit;
     XY previous;
     auto bounds = Bounds::around(p, radius * 1.02);
-    for (size_t i = 0; i < t.points.size(); ++i) {
+    const auto end = last < 0 ? int(t.points.size()) : std::min(int(t.points.size()), last + 1);
+    for (int i = std::max(first, 0); i < end; ++i) {
         XY current = projected ? (*projected)[i] : project(t.points[i].geo);
-        if (!i || t.points[i].newPart)
+        if (i <= first || !i || t.points[i].newPart)
             previous = current;
         if (std::min(previous.x, current.x) > bounds.right || std::max(previous.x, current.x) < bounds.left ||
             std::min(previous.y, current.y) > bounds.bottom || std::max(previous.y, current.y) < bounds.top) {
@@ -54,7 +56,7 @@ std::optional<double> nearestPoint(const Track &t, Geo g, double radius, double 
             continue;
         }
         double f = 1;
-        if (i && !t.points[i].newPart)
+        if (i > first && i && !t.points[i].newPart)
             f = fraction(p, previous, current);
         XY nearest = f == 1 ? current : interpolate(previous, current, f);
         double metres = distance(p, nearest);
@@ -123,60 +125,6 @@ Portion checkedPortion(const Track &t, Portion s) {
 }
 
 namespace {
-void require(bool ok, const QString &message = "Structure du GPX incompatible avec cette modification.") {
-    if (!ok)
-        throw Error(message);
-}
-constexpr auto profileNs = "urn:offroad:qt:1";
-constexpr auto osmandNs = "https://osmand.net/docs/technical/osmand-file-formats/osmand-gpx";
-
-QDomDocument document(const QByteArray &bytes) {
-    QDomDocument result;
-    // Le lecteur d'entrée refuse déjà les DTD. Conserver les préfixes des
-    // extensions et l'arbre d'origine, y compris les wpt et les autres traces.
-    require(bool(result.setContent(bytes)));
-    return result;
-}
-QString prefixOf(const QDomElement &parent) {
-    auto name = parent.tagName();
-    return name.left(name.lastIndexOf(':') + 1);
-}
-bool isTag(const QDomElement &e, QStringView name) {
-    return e.tagName().section(':', -1) == name;
-}
-std::vector<QDomElement> children(const QDomElement &e, QStringView name) {
-    std::vector<QDomElement> result;
-    for (auto el = e.firstChildElement(); !el.isNull(); el = el.nextSiblingElement())
-        if (isTag(el, name))
-            result.push_back(el);
-    return result;
-}
-QDomElement child(const QDomElement &e, QStringView name) {
-    for (auto el = e.firstChildElement(); !el.isNull(); el = el.nextSiblingElement())
-        if (isTag(el, name))
-            return el;
-    return {};
-}
-QDomElement ensure(QDomElement parent, const QString &name, const QString &prefix) {
-    auto existing = child(parent, name);
-    if (!existing.isNull())
-        return existing;
-    auto node = parent.ownerDocument().createElement(prefix + name);
-    parent.appendChild(node);
-    return node;
-}
-QString declare(QDomElement root, QString key, QString uri) {
-    while (root.hasAttribute("xmlns:" + key) && root.attribute("xmlns:" + key) != uri)
-        key += "_";
-    root.setAttribute("xmlns:" + key, uri);
-    return key + ":";
-}
-void setContent(QDomElement node, QString value) {
-    while (!node.firstChild().isNull())
-        node.removeChild(node.firstChild());
-    node.appendChild(node.ownerDocument().createTextNode(value));
-}
-
 struct Splice {
     int part = 0; // numéro de trkseg, y compris ceux vides
     int base = 0; // début du trkseg dans le tableau de points
@@ -208,8 +156,7 @@ Splice locate(QDomElement root, const Portion &range) {
                 }
                 return s;
             }
-            if (n >= 2)
-                s.base += n;
+            s.base += n;
             ++s.part;
         }
     }
@@ -264,6 +211,12 @@ void shareViaPoints(Track &patch) {
         int n = patch.stops[i];
         require(n > 0 && n < int(patch.points.size()) && patch.points[n].geo == patch.points[n - 1].geo);
         patch.points.erase(patch.points.begin() + n);
+        if (!patch.annotations.empty()) {
+            QMap<int, QString> shifted;
+            for (auto it = patch.annotations.cbegin(); it != patch.annotations.cend(); ++it)
+                shifted[it.key() >= n ? it.key() - 1 : it.key()] = it.value();
+            patch.annotations = std::move(shifted);
+        }
         for (auto &s : patch.sections) {
             if (s.from >= n)
                 --s.from;
@@ -274,7 +227,7 @@ void shareViaPoints(Track &patch) {
             --patch.stops[k];
     }
 }
-void replacePoints(Splice &s, const Track &patch) {
+void replacePoints(Splice &s, const Track &patch, const QString &local) {
     auto list = children(s.section, u"trkpt");
     auto doc = s.section.ownerDocument();
     auto prefix = prefixOf(s.section);
@@ -282,6 +235,15 @@ void replacePoints(Splice &s, const Track &patch) {
     s.delta = s.end - int(std::floor(s.b));
     // Conserver les sommets choisis eux-mêmes s'ils existent déjà. Ne fabriquer
     // ni date, ni capteur, ni mesure GPS sur la nouvelle géométrie.
+    const bool joins = patch.stops.size() > 2;
+    auto join = [&](QDomElement pt) {
+        auto ext = ensure(pt, "extensions", prefix);
+        setContent(ensure(ext, "routeJoin", local), "true");
+    };
+    if (joins && s.a == std::floor(s.a))
+        join(list.at(int(s.a)));
+    if (joins && s.b == std::floor(s.b))
+        join(list.at(int(s.b)));
     auto left = list.at(int(s.a));
     for (int i = int(s.a) + 1; i < int(std::ceil(s.b)); ++i)
         s.section.removeChild(list.at(i));
@@ -289,14 +251,33 @@ void replacePoints(Splice &s, const Track &patch) {
     int limit = int(patch.points.size()) - (s.b == std::floor(s.b) ? 1 : 0);
     for (int i = start; i < limit; ++i) {
         auto &pt = patch.points[i];
+        auto original = patch.originalSamples.constFind(i);
+        if (original != patch.originalSamples.cend()) {
+            int index = int(s.a) + original.value();
+            require(index >= 0 && index < s.oldSize);
+            auto node = list[index].cloneNode(true).toElement();
+            require(node.attribute("lat").toDouble() == pt.geo.lat &&
+                        node.attribute("lon").toDouble() == pt.geo.lon,
+                    "Un relevé conservé ne correspond plus au GPX.");
+            s.section.insertAfter(node, left);
+            left = node;
+            continue;
+        }
         auto node = doc.createElement(prefix + "trkpt");
         node.setAttribute("lat", QString::number(pt.geo.lat, 'f', 7));
         node.setAttribute("lon", QString::number(pt.geo.lon, 'f', 7));
         if (std::isfinite(pt.height))
             setContent(ensure(node, "ele", prefix), QString::number(pt.height, 'f', 1));
-        if (!s.indexed &&
-            std::find(patch.stops.begin() + 1, patch.stops.end() - 1, i) != patch.stops.end() - 1)
+        if (patch.annotations.contains(i))
+            setContent(ensure(node, "name", prefix), patch.annotations.value(i));
+        else if (!s.indexed &&
+                 std::find(patch.stops.begin() + 1, patch.stops.end() - 1, i) != patch.stops.end() - 1)
             setContent(ensure(node, "name", prefix), "Passage");
+        if (joins && (i == 0 || i + 1 == int(patch.points.size())))
+            join(node);
+        if (!s.indexed && i > 0 && i + 1 < int(patch.points.size()) &&
+            std::binary_search(patch.stops.begin(), patch.stops.end(), i))
+            setContent(ensure(ensure(node, "extensions", prefix), "passage", local), "fixed");
         s.section.insertAfter(node, left);
         left = node;
     }
@@ -337,6 +318,8 @@ void adjustRoute(const Splice &s, const Track &patch, const QString &ns) {
         auto r = doc.createElement(prefix + "rtept");
         r.setAttribute("lat", QString::number(p.lat, 'f', 7));
         r.setAttribute("lon", QString::number(p.lon, 'f', 7));
+        if (patch.annotations.contains(ix))
+            setContent(ensure(r, "name", prefix), patch.annotations.value(ix));
         auto ext = ensure(r, "extensions", prefix);
         setContent(ensure(ext, "profile", ns), mobileProfile(patch.mode));
         setContent(ensure(ext, "trkpt_idx", ns), QString::number(ix + s.begin));
@@ -345,58 +328,6 @@ void adjustRoute(const Splice &s, const Track &patch, const QString &ns) {
         else
             rte.appendChild(r);
     }
-}
-
-void removeTurn(QDomElement el) {
-    for (auto key : {"turnType", "turnAngle", "turnLanes", "skipTurn"})
-        el.removeAttribute(key);
-}
-void trimSegment(QDomElement el, const Track &t, const Segment &s, double from, double to, int newFrom) {
-    int first = int(std::floor(from)), last = int(std::ceil(to));
-    require(s.from <= first && last <= s.to && first < last);
-    el.setAttribute("startTrkptIdx", newFrom);
-    if (from == s.from && to == s.to)
-        return;
-    if (from > s.from)
-        removeTurn(el);
-    int sign = el.attribute("length").startsWith('-') ? -1 : 1;
-    el.setAttribute("length", sign * (last - first + 1));
-    if (el.hasAttribute("segmentTime")) {
-        double old = t.points[s.to].metres - t.points[s.from].metres;
-        double length = tracePoint(t, to).metres - tracePoint(t, from).metres;
-        el.setAttribute("segmentTime", QString::number(old > 0 ? s.seconds * length / old : 0., 'f', 2));
-    }
-    for (auto key : {"pointTypes", "pointNames"}) {
-        if (!el.hasAttribute(key))
-            continue;
-        auto tags = el.attribute(key).split(';');
-        QStringList cut;
-        for (int i = first; i <= last; ++i)
-            cut << ((i < from || i > to) ? QString() : tags.value(i - s.from));
-        while (!cut.empty() && cut.last().isEmpty())
-            cut.removeLast();
-        if (cut.empty())
-            el.removeAttribute(key);
-        else
-            el.setAttribute(key, cut.join(';'));
-    }
-}
-
-QString renumber(QString text, const std::vector<int> &ids) {
-    auto points = text.split(';');
-    for (auto &point : points) {
-        if (point.isEmpty())
-            continue;
-        auto values = point.split(',');
-        for (auto &v : values) {
-            bool ok;
-            int id = v.toInt(&ok);
-            require(ok && id >= 0 && id < int(ids.size()));
-            v = QString::number(ids[id]);
-        }
-        point = values.join(',');
-    }
-    return points.join(';');
 }
 
 // Conserver le dictionnaire, les instructions et les extensions des voies
@@ -469,12 +400,14 @@ void replaceSections(const Splice &s, const Track &base, const Track &patch, con
         unmatched(0, s.begin);
     for (auto el : left)
         routeNode.appendChild(el);
+    size_t pointIndex = 0;
     for (auto el : children(child(patchExt, u"route"), u"segment")) {
         auto node = doc.importNode(el, true).toElement();
         node.setTagName(segPrefix + "segment");
         int idx = node.attribute("startTrkptIdx").toInt();
         node.setAttribute("startTrkptIdx", idx + s.begin);
-        node.setAttribute(local + "profile", patch.mode);
+        node.setAttribute(local + "profile",
+                          patch.sections.at(pointIndex++).straight ? QString("default") : patch.mode);
         if (idx == 0 && s.begin > 0 && node.attribute("turnType") == "C")
             removeTurn(node);
         for (auto key : {"types", "names", "pointTypes", "pointNames"})
@@ -514,15 +447,14 @@ Track combine(QDomDocument &xml, Splice &s, const Track &t, Track &patch, const 
     patch.summarize(false);
     auto root = xml.documentElement();
     QString ns = declare(root, "osmand", osmandNs), local = declare(root, "offroad", profileNs);
-    replacePoints(s, patch);
+    replacePoints(s, patch, local);
     adjustRoute(s, patch, ns);
     replaceSections(s, t, patch, ns, local);
     updateBounds(root, patch);
     if (s.a == 0 && s.b == s.oldSize - 1 && s.oldSize == int(t.points.size())) {
         auto keywords = child(child(root, u"metadata"), u"keywords");
-        if (keywords.text() == "offroad-vtt" || keywords.text() == "offroad-enduro")
-            setContent(keywords,
-                       patch.mode == "vtt" || patch.mode == "enduro" ? "offroad-" + patch.mode : QString());
+        if (!profileForKeyword(keywords.text()).isEmpty())
+            setContent(keywords, offroadKeyword(patch.mode));
     }
     if (cancel && cancel())
         throw Error("Calcul annulé.");
@@ -617,6 +549,7 @@ Replacement spliceDetour(const Track &t, Portion selection, Track replacement, c
     }
     auto &patch = encoded.empty() ? replacement : encoded;
     auto updated = combine(xml, splice, t, patch, cancel);
+    updated.geometryEdited = true;
     // Les alertes liées au geste ne sont pas des balises GPX. Conserver
     // celles des tronçons qui subsistent, y compris si un tronçon est coupé
     // en deux. Une retouche indépendante ne doit pas masquer une alerte.

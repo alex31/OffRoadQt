@@ -31,7 +31,7 @@ struct Feature {
     std::vector<XY> line;
     std::vector<std::vector<XY>> holes;
     Tags tags;
-    QString name, ref, elevation;
+    QString name, ref, elevation, downloadName;
     quint64 id = 0;
     bool area = false;
 };
@@ -67,6 +67,7 @@ struct Place {
     XY xy;
     int rank;
     const uchar *streets = nullptr;
+    QString sourceFile{}; // carte locale détaillée, renseignée par Atlas::find
 };
 using Stop = std::function<bool()>;
 using FeatureSink = std::function<void(Feature &&)>;

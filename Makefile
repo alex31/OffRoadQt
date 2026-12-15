@@ -18,7 +18,7 @@ qt:
 
 test-qt:
 	cmake -S qt -B qt/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-	cmake --build qt/build --parallel $(JOBS) --target offroad-tests offroad-testtexture
+	cmake --build qt/build --parallel $(JOBS) --target offroad-tests offroad-testedit offroad-testworkshop offroad-testbackgrounds offroad-testcircuits offroad-testworld offroad-testtopo offroad-testtexture
 	ctest --test-dir qt/build --output-on-failure
 
 paquet-qt: qt

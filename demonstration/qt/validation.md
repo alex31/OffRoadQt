@@ -1,8 +1,184 @@
 # OffRoad Qt · validation sous Linux
 
-Essais des 12 et 13 décembre 2026 sous Kubuntu 26.04 x86_64, Qt 6.10.2, GCC 15.2 et CMake 4.2.3. La commande `make paquet-qt` regroupe le binaire et les sources dans une archive Linux. Voir [le guide du portage](../../qt/README.md).
+Essais du 12 au 15 décembre 2026 sous Kubuntu 26.04 x86_64, Qt 6.10.2, GCC 15.2 et CMake 4.2.3. La commande `make paquet-qt` regroupe le binaire et les sources dans une archive Linux. Voir [le guide du portage](../../qt/README.md).
 
 [Voir la fenêtre VTT](apercu-vtt.png) · [Voir la fenêtre enduro](apercu-enduro.png)
+
+## OSM Topographique et carte seule · version locale 0.5.1
+
+### Comparer deux fonds
+
+Dans **Fond**, choisir **OSM Topographique · Tracestrack**. Après saisie d’une clé personnelle, comparer avec **F12**. En carte seule, **Maj+A** atténue les traits de la trace et des pistes pour mieux voir le fond.
+
+La suite `offroad-testtopo` utilise une clé fictive et des images de test fournies par un serveur local. Elle vérifie les coordonnées des tuiles, les changements de fond, le cache en mémoire, l’annulation des requêtes, les refus d’accès, les quotas, les redirections et le retour aux cartes locales. Pour l’Ariège, la couche de pistes et d’accès privés a été comparée au rendu sur fond transparent avec le même cadrage et le même facteur d’échelle.
+
+Les essais graphiques avec des tuiles de test ont couvert les menus **Fond** et **Cartes**, la saisie masquée, les bascules **Pistes** et **F12** et la carte seule en 1 600 × 1 200 et en 4K. Sur le même cadrage, le retour au fond topographique n’a demandé aucune nouvelle tuile. La vérification du service en production nécessite une clé personnelle.
+
+### Voir le chemin sous une trace
+
+Avec [la boucle de Foix](boucle-foix.gpx), centrer la carte près du point 574 et passer en carte seule avec **Maj+F11**. Le chemin entre le croisement et P1 change de représentation par rapport au sentier qui part vers l’est. **Maj+A** permet de le lire directement sans perdre le tracé.
+
+| Affichage normal | Après Maj+A |
+|---|---|
+| ![Tracé fléché de Foix à 80 %](trace-normale.png) | ![Piste et sentier sous la trace à 50 %](trace-translucide.png) |
+
+Les captures proviennent du rendu OpenGL sur écran virtuel X11 en 1 600 × 1 200, avec les données des [contributeurs d’OpenStreetMap](https://www.openstreetmap.org/copyright). Les tests contrôlent l’opacité d’une trace qui se croise et celle des pistes sur les quatre échelles de la légende. Le canal alpha passe de 204 à environ 128 sur 255, puis revient à 204. Le GPX et la position d’historique sont conservés.
+
+Sous KWin Wayland virtuel en 3 840 × 2 160 à 145 %, deux pressions sur **Maj+A** ont rendu une image identique au pixel près, avec ou sans GPX. Le changement d’opacité a également été vérifié sur CartoExploreur, deux cartes Garmin et un serveur local de tuiles de test. La bascule n’a demandé aucune nouvelle tuile. Les essais de **Maj+F11** depuis une fenêtre normale, maximisée et déjà en plein écran ont vérifié l’absence de boutons, les mouvements de la carte et la restitution du profil, du défilement et des bornes A et B. Le pilote utilisé pour ces tests est Mesa llvmpipe.
+
+### Trouver et installer la carte d’un lieu
+
+- Des téléchargements réels dans des dossiers temporaires ont fourni les cartes régionales d’Andorre et de Monaco. À Andorre-la-Vieille, un trajet à pied entre `42.4979185,1.5032264` et `42.5071,1.5218` a été calculé hors ligne avec le seul OBF téléchargé. Il comporte 167 points pour 2,07 km.
+- Le catalogue testé contient 1 046 régions reconnues. Le test facultatif `realCatalogue` contrôle les régions retenues pour dix-sept positions, dont Foix, Barcelone, Paris, Tokyo, Montréal, Rio de Janeiro, Nairobi et Sydney. Pour le reproduire, faire pointer `OFFROAD_TEST_WORLD` vers un dossier réunissant `catalogue/regions.ocbf`, `catalogue/cartes.xml.gz` et `maps/Andorra_europe.obf`.
+- À Foix, les menus **Fond** et **Cartes** ont proposé le fond OSM, CartoExploreur, deux fichiers Garmin et les deux échelles IGN en ligne. À Andorre-la-Vieille, le fond OSM et une carte Garmin couvrant le lieu ont été proposés. Le nombre varie avec les fichiers enregistrés sur le poste.
+- La suite `offroad-testworld` utilise des serveurs HTTP locaux pour reproduire les réponses, les retards et les pannes sans interroger les services publics. Elle contrôle notamment la saisie sans requête réseau, le choix par coordonnées, les îles et les enclaves, le cache, les tuiles visibles, l’annulation, la reprise, le changement de document et la conservation des fichiers existants. Un téléchargement qui se termine pendant que **Cartes** est ouvert ajoute la carte sans décocher les autres choix.
+
+## Boucles et trèfles · version locale 0.4.1
+
+### Recalcul de traces fermées
+
+Sur un parcours VTT de 55,51 km dans la Montagne Noire, les relevés de départ et d’arrivée sont distants de 6,13 m. Le profil Moto testé exclut onze catégories. Avec **Respect de la forme** à **1**, le calcul antérieur donnait 105,30 km, dont 73,28 km sur des portions empruntées dans les deux sens, en cumulant les deux passages. Il comportait huit demi-tours directs. Avec la même trace et les mêmes choix de voies, la version 0.4.1 présente cinq solutions. Chacune revient à son départ et utilise chaque arête au plus une fois.
+
+| Réglage | Distance | Écart moyen de forme | Distance sur des arêtes reprises |
+|---|---:|---:|---:|
+| Longueur · 0,5 | 55,64 km | 859 m | 0 m |
+| Équilibre · 1 | 57,59 km | 623 m | 0 m |
+| Forme · 2 | 52,17 km | 599 m | 0 m |
+
+Le départ du circuit équilibré est à 15 m du début du GPX et à 9 m de sa fin. Les 31,14 km d’accès moto incertain restent signalés. Les fichiers personnels sont conservés hors des sources et du paquet.
+
+### Contrôle de la géométrie
+
+Un banc local utilise 53 GPX distincts d’un seul tronçon, de 2,45 à 68,25 km, dont les extrémités remplissent le critère de boucle. Les essais de création reprennent le départ et le relevé à mi-distance, puis le départ et les relevés au tiers et aux deux tiers du trajet. Ils emploient le même calcul que **Ctrl+L**. Chaque résultat est relu après export GPX. Le contrôle compare les arêtes entre coordonnées successives indépendamment du sens et ignore les doublons sans distance aux étapes.
+
+| Profil | Recalculs aboutis sur 53 | Propositions GPX vérifiées | Créations à deux points sur 53 | Créations à trois points sur 53 |
+|---|---:|---:|---:|---:|
+| Moto | 51 | 122 | 46 | 41 |
+| VTT | 53 | 155 | 51 | 47 |
+| Rando pédestre | 53 | 140 | 53 | 52 |
+
+Les 417 propositions et les 290 circuits créés n’ont donné aucune répétition d’arête. Les cas restants n’ont pas produit de circuit. Sur les deux parcours de randonnée refusés en moto, le réseau autour du départ ne permettait pas de retenir une composante assez étendue dans la zone explorée. Des routes distinctes peuvent rester proches. La carte et la signalisation restent à contrôler sur le terrain.
+
+### Essais reproductibles
+
+- Avec la carte de l’Ariège, ouvrir [la boucle de Foix](boucle-foix.gpx) puis choisir **Moto**, décocher G4, G5, Sentier et Chemin équestre et laisser les autres catégories cochées. **Ctrl+Alt+R** puis le réglage **1** donnent [l’aperçu en tirets bleus et vert fléché](boucle-foix-moto.png). Le détour est important et le volet le signale.
+- Pour vérifier un trèfle, ouvrir [le GPX de Nîmes](trefle-nimes.gpx) avec la carte du Gard. Les [trois pétales](trefle-nimes.png) passent par le même carrefour. Un autre exemple par coordonnées figure dans le [guide](../../qt/README.md#boucles-et-parcours-en-trèfle).
+- Le test `offroad-testcircuits` couvre les voies à sens unique, les branches en impasse, les véritables ponts du graphe, les carrefours, les chaussées proches, les exclusions, l’annulation et les commandes de création. Le test `conversionWithParts` de la suite `offroad-testworkshop` contrôle les coupures. Le paramètre facultatif `OFFROAD_TEST_BOUCLE` permet d’essayer un autre GPX en boucle avec le profil Moto du poste. L’OBF correspondant doit être installé.
+- Sur écran virtuel X11 en 1 600 × 1 200 et sous KWin Wayland en 3 840 × 2 160 à 145 %, les essais ont couvert le recalcul avec comparaison par **Espace**, l’application, **Ctrl+Z** et une création en huit avec **Ctrl+L** puis **Ctrl+Entrée**. Un refus de recalcul sur une trace de randonnée a laissé le GPX et la position d’historique inchangés.
+
+## Fonds cartographiques · version locale 0.4.0
+
+### Essais sur les données locales
+
+Les cartes utilisées pour ces contrôles ne sont pas redistribuées. Les GPX de démonstration restent les mêmes que dans la version 0.3.0.
+
+- **CartoExploreur.** Les 26 images CD des 13 départements d’Occitanie ont passé le contrôle bzip2. Pour l’Ariège Est, 24 lectures à des positions différentes, y compris en fin de fichier, ont été comparées à la décompression complète de l’ISO. Le lecteur accède ensuite aux blocs utiles à partir d’un index de positions.
+- **Inventaire.** Le dossier d’essai comprend 182 images CD. Le lecteur utilise les 179 archives métropolitaines, Corse comprise, soit 5 940 feuilles distinctes de 10 km après retrait des doublons. Les CD métropolitains sont identifiés **IGN_TOP25**. Les trois CD de Guyane et de La Réunion utilisent une variante non gérée. La série 1:100 000 est consultée dans l’explorateur officiel.
+- **Contrôle des défauts.** Dans l’archive de Haute-Marne Sud, un des 694 blocs bzip2 est illisible. Le défaut a été confirmé par l’utilitaire système. Le lecteur exclut ce bloc et affiche la feuille concernée au niveau intact disponible. Deux feuilles d’Ardèche ont aussi demandé une autre résolution à certains endroits. Les originaux restent inchangés.
+- **Projection.** Pour Foix, Toulouse et Paris, la conversion du WGS 84 vers le Lambert II étendu est comparée aux résultats de PROJ. Le même contrôle en Lambert IV porte sur Ajaccio et Bastia. L’écart inférieur à cinq centimètres avec ce calcul de référence ne donne pas la précision des relevés GPS, des routes ou de la carte papier.
+- **Garmin.** Le lecteur a ouvert une carte TOPO France v4 PRO à blocs GMP et une carte sudtopo à fichiers TRE, RGN et LBL. Les deux utilisent les styles TYP contenus dans les fichiers IMG.
+
+Les départs et arrivées du [tableau des cas d’Occitanie](../../qt/occitanie.tsv) ont servi à contrôler deux vues par département et par fond au zoom 15, avec un facteur 1,45. Les **78 vues** sur CartoExploreur et les deux Garmin ont toutes fourni une image. Pour les 39 vues de départ, les géométries, niveaux et indicateurs d’accès privé des pistes OSM ont été comparés au rendu OBF seul.
+
+### Édition et comparaison IGN
+
+Un test supplémentaire charge la trace VTT de l’Ariège, sélectionne les bornes 116 et 216 et tire le tracé vers un passage fixé. L’export en mémoire est identique sur les quatre fonds, OSM compris. L’annulation retrouve les octets du GPX initial. Le changement de fond ne modifie ni l’historique ni les numéros de sélection.
+
+Les essais graphiques ont couvert le bureau virtuel KWin Wayland en 3 840 × 2 160 à 145 % et un écran virtuel X11 en 1 600 × 1 200. Ils comprennent le rappel du fond précédent avec **F12**, la lecture de la légende, la superposition des pistes et l’aperçu d’un raccourci. Dans une vue de comparaison, le SCAN 25 et le SCAN 100 ont été affichés autour de Foix dans l’[explorateur officiel](https://cartes.gouv.fr/aide/fr/guides-utilisateur/visualiseur-cartographique/partager-une-carte/), avec la trace dessinée dans Qt. Le site et l’accès au réseau conditionnent cet affichage.
+
+Pour reproduire les tests automatisés avec ses propres cartes couvrant Foix, définir `OFFROAD_TEST_FONDS` avec une liste de chemins séparés par des deux-points. Sans cette variable les tests utilisent des dalles de couleur synthétiques. Les tests de la vue Web ne font pas de demande réseau automatique.
+
+```sh
+make test-qt
+QT_QPA_PLATFORM=offscreen OFFROAD_TEST_FONDS="/chemin/vers/mes-CD:/chemin/vers/carte.img" \
+    qt/build/offroad-testbackgrounds
+```
+
+## Édition unifiée et changement d’activité · version locale 0.3.0
+
+### Les gestes dans la fenêtre
+
+Sur un bureau KWin Wayland virtuel de 3 840 × 2 160 à 145 %, la saisie des points 410 et 697 de la boucle de Foix, suivie de **C**, a encadré 288 relevés et 7,10 km. Le clic sur le [losange P1](passage-foix.png) suivi de **Suppr** a réduit cette partie à **2,09 km**, soit 102 relevés de 410 à 511. Le contrôle automatisé compare aussi chaque coordonnée extérieure à la portion d’origine. Après avoir replié **Détails**, **Ctrl+Z** a rétabli les bornes initiales. Le glissement de la poignée A jusqu’au nº 417 a réduit la sélection à 6,91 km sans modifier le GPX. [Comparer la liaison sans P1](retrait-foix.png).
+
+Les contrôles Qt couvrent également les deux occurrences du même carrefour aux nº 465 et 622, un relevé de 50 000 points, la pose et la libération d’une contrainte, l’insertion d’un détour puis le déplacement et le retrait de son passage sur GPX brut et indexé, un repère libre conservé après recalcul et la réouverture d’une sélection dans un projet. Ils vérifient la géométrie des points voisins et la restauration par l’historique.
+
+Un test de cadrage supplémentaire ouvre une trace puis plusieurs GPX et centre la carte explicitement avant le prochain rafraîchissement. Les niveaux 16 et 17 ainsi demandés doivent être conservés. Une demande de cadrage automatique en attente retarde l’annonce de disponibilité de la carte. Un déplacement explicite annule cette demande.
+
+### Une liste de chemins par profil
+
+Le [module Chemins autorisés](chemins-profil.png) propose 33 cases dans quatre groupes. Les essais utilisent des préférences temporaires. Une ancienne catégorie réservée au glissement devient exclue. Les changements sur un profil restent indépendants des autres profils. Les tests comparent les balises des segments calculés, notamment lors du glissement direct, du recalcul entre deux bornes, d’un raccourci et de l’adaptation complète.
+
+### Adapter la boucle de Foix
+
+Exemple reproductible sur la carte de l’Ariège de décembre 2026. Ouvrir `demonstration/qt/boucle-foix.gpx` (24,46 km), choisir **Moto**, puis partir de toutes les cases cochées. Décocher G4, G5, Sentier, Chemin équestre, S3 à S6, les états du sol 5 à 8 et les classes de randonnée T2 à T6. Les niveaux inconnus restent cochés dans cet exemple. Cliquer sur **Recalculer toute la trace**.
+
+| Priorité | Distance | Écart moyen de forme | Longueur avec accès moto à vérifier |
+|---|---:|---:|---:|
+| [0,5 · Longueur](adaptation-longueur.png) | 32,00 km | 541 m | 4,03 km |
+| [1 · Équilibre](adaptation-equilibre.png) | 34,74 km | 387 m | 8,53 km |
+| [2 · Forme](adaptation-forme.png) | 45,96 km | 253 m | 20,36 km |
+
+Sept solutions sont disponibles dans cet exemple. Le test vérifie que l’écart moyen de forme ne croît pas quand on augmente la priorité à la forme, et que l’écart absolu de longueur ne diminue pas. Les coupures, les repères libres et le profil d’activité sont relus dans les GPX de sortie. Le lecteur indépendant d’OsmAnd a relu 1 123 segments de guidage dans dix exports d’essai, dont les variantes Moto et Rando pédestre. Ces essais ne vérifient ni les conditions sur le terrain ni l’affichage sur un téléphone.
+
+Les sections suivantes conservent les mesures des versions antérieures et leurs anciennes captures. Les libellés et la présentation ont évolué depuis ces essais.
+
+## Projets, variantes et sélections multiples · version locale 0.2.0
+
+[Ouvrir les trois variantes de Foix](variantes-foix.orqt) · [Comparer les parcours](atelier-variantes.png) · [Aperçu du raccourci](atelier-raccourci.png) · [Sélection disjointe](atelier-plages.png) · [Guide des exercices](../../qt/atelier.md)
+
+Les numéros de points ci-dessous sont ceux de la [boucle initiale](boucle-foix.gpx). Les montées sont les estimations de la carte locale d’Ariège, sans dalles de terrain supplémentaires.
+
+| Variante | Bornes dans l’éditeur | Points | Distance | Montée estimée | Gués cartographiés |
+|---|---|---:|---:|---:|---:|
+| Référence | Parcours entier | 1 141 | 24,46 km | 1 191 m | 3 |
+| Raccourci VTT | 410 à 697 | 955 | 19,45 km | 898 m | 2 |
+| Retrait de l’aller-retour | 465 à 622 | 984 | 21,07 km | 1 032 m | 3 |
+
+Le trajet de 7,10 km entre les points 410 et 697 est remplacé par une liaison de 2,09 km. Le second exercice conserve un seul exemplaire du carrefour où se rejoignent les deux bornes. Le raccourcissement refuse un raccord hors réseau, la suppression d’une boucle complète ou un gain inférieur à un mètre. Ces essais ne préjugent pas de la praticabilité sur le terrain.
+
+Les trois suites Qt ont donné **93 contrôles généraux, 42 contrôles de l’éditeur et 32 contrôles des nouvelles fonctions**, soit 167 réussites, sans échec ni cas ignoré avec les cartes locales. Le test séparé des textures OpenGL a réussi.
+
+Le projet a été rouvert sans les GPX sources ni carte routable. L’annulation et le rétablissement du raccourci ont conservé les deux autres parcours. Les tests de sauvegarde vérifient également la réouverture d’une proposition non appliquée, de dessins en cours, des notes, des exclusions et d’un historique après suppression sélective. Une ouverture impossible doit laisser le projet courant disponible.
+
+Sur un bureau KWin Wayland virtuel de 3 840 × 2 160 à 145 %, les gestes sur le fond de carte ont produit **2 plages et 222 points**, puis **4 plages et 257 points** après ajout, puis **8 plages et 201 points** après soustraction. Copier et ajouter ces 201 points à une variante de la boucle a donné **1 342 points et 9 tronçons**. L’annulation a restauré la sélection et les 1 141 points d’origine. Dans le même environnement, la saisie des deux numéros, **S**, **Ctrl+Maj+D**, **Ctrl+Z** et **Ctrl+Y** ont fait passer la sortie de 1 141 à 955 points, puis à 1 141 et à nouveau à 955. **Maj+F8** a ouvert le guide et **F7** puis **F6** ont changé le profil dans la légende d’accès. La suite Qt de l’atelier a également été relancée aux facteurs 1,45 et 2.
+
+Une série complémentaire de 60 sélections sur les sorties d’Ariège et d’Hérault, de Foix, de Toulouse et sur une version sans guidage de la boucle a produit 420 exports. La relecture a vérifié l’ordre des points, les coupures et les mesures conservées, y compris aux jonctions de même position. Sur un sous-ensemble complété des exemples de routage et de relief, les lecteurs `GpxUtilities` et `RouteImporter` d’OsmAnd ont retrouvé les indices et les **12 337 segments de guidage de 172 fichiers**. Cet essai est distinct d’une ouverture dans un téléphone.
+
+### Couper le début ou la fin après une sélection rectangulaire
+
+Sur la [trace VTT d’Ariège](../vtt-ariege.gpx), le rectangle contient les points 165 à 211. Dans l’[aperçu de Couper avant](atelier-coupe-avant.png), les 164 points à retirer sont indiqués en orange et les 379 points conservés restent visibles sur le tracé vert. Le nouveau départ est le point 165. Après validation, les 47 points du rectangle restent sélectionnés et portent les numéros 1 à 47. **Couper après** permet alors de garder ces 47 points, soit 1,44 km. Deux annulations restaurent la trace de 543 points et la sélection initiale.
+
+Ce scénario a été vérifié en plein écran sous KWin Wayland virtuel à 145 % sur 3 840 × 2 160. Les essais Qt contrôlent le dessin des cercles, la comparaison avec **Espace**, les deux ordres de coupe et la reprise d’une coupe en attente à la jonction de deux tronçons. Un rectangle vide laisse les points visibles.
+
+### Lecture du terrain près de Foix
+
+Les trois positions du [GPX sans altitude](relief-foix.gpx) tiennent dans une seule dalle kilométrique en Lambert-93. Les grilles à 1 m et à 5 m ont été téléchargées par [WMS Raster](https://cartes.gouv.fr/aide/fr/guides-utilisateur/utiliser-les-services-de-la-geoplateforme/diffusion/wms-raster/) depuis le [MNT IGN RGE ALTI](https://www.data.gouv.fr/datasets/rge-alti-r). Une seconde demande a réutilisé la dalle. Le profil et le report ont été contrôlés sans OBF. L’application a conservé les trois couples latitude-longitude. L’annulation a rétabli le GPX initial.
+
+| Latitude, longitude | Grille locale 1 m | Grille locale 5 m | [Service de calcul de l’IGN](https://cartes.gouv.fr/aide/fr/guides-utilisateur/utiliser-les-services-de-la-geoplateforme/calcul-altimetrique/) |
+|---|---:|---:|---:|
+| 42,963 · 1,606 | 386,83 m | 386,91 m | 386,86 m |
+| 42,963 · 1,611 | 388,04 m | 388,11 m | 387,76 m |
+| 42,968 · 1,612 | 486,92 m | 486,52 m | 487,69 m |
+
+Sur ces trois points, l’écart maximal entre la grille locale à 1 m et le service IGN est d’environ 0,77 m. Cette comparaison porte sur deux lectures du relief. Elle ne mesure pas l’erreur par rapport à une altitude relevée sur le terrain. Le service de calcul en ligne a servi uniquement à ce contrôle indépendant. Après téléchargement, l’application interpole les hauteurs localement.
+
+## Édition au clavier et à la souris
+
+[Guide des gestes](../../qt/edition.md) · [Sélection à 1 600 × 1 200](editeur.png) · [Grand écran](edition-grand-ecran.png) · [Commandes F8](raccourcis.png) · [Analyse du relief](edition-analyse.png)
+
+Avec les cartes locales des 13 départements, `make test-qt` a donné **93 contrôles dans la suite générale et 42 dans celle de l’éditeur**, sans échec ni cas ignoré. Le contrôle distinct des textures OpenGL a réussi. Les 14 cas ciblés sur la disposition et les gestes passent aussi aux facteurs d’échelle 1,45 et 2.
+
+Les tests d’interface contrôlent la présence simultanée de la liste de points, de la carte, du profil réglable, des propriétés de la sélection et de l’historique. La carte occupe 879 × 849 pixels logiques dans une fenêtre de 1 600 × 1 200 et 1 766 × 1 084 dans une fenêtre de 2 649 × 1 490. La disposition a aussi été vérifiée à 3 840 × 2 160. Les dimensions indiquées sont celles des captures avec le thème Breeze.
+
+Un essai distinct a fait tourner l’application sous KWin Wayland dans un écran virtuel de 3 840 × 2 160 à 145 %, avec Mesa llvmpipe. Les événements souris et clavier injectés dans le compositeur ont permis de passer en plein écran, d’ouvrir l’éditeur, de sélectionner 101 points sur le profil, de les cadrer, de recalculer la plage, d’appliquer, d’annuler et de rétablir le changement, puis d’afficher les commandes. Le contrôle séparé des textures EGL a utilisé le pilote NVIDIA avec une GeForce RTX 3060. Le bureau personnel et ses raccourcis globaux ne sont pas intervenus dans cet essai.
+
+Sur une version densifiée de la trace d’Ariège, les clics ont permis de sélectionner le point 18 073 depuis le profil. **Suppr** a ramené le nombre de points de 48 780 à 48 779. **Ctrl+Z** a restauré les 48 780 points et **Ctrl+Y** a rétabli la suppression. Un essai distinct dans la liste vérifie qu’un clic simple sur la borne active sélectionne cette seule ligne et qu’un clic droit à l’intérieur de la plage conserve les deux bornes.
+
+Sur la [trace VTT d’Ariège](../vtt-ariege.gpx), les bornes 116 et 216 donnent une plage de 2,37 km. Le [recalcul avec évitement des gués](edition-routage.png) fait passer la sortie de 11,57 à 12,49 km et de 543 à 566 points. Dans [l’aperçu](edition-detour.png), le tracé conservé est bleu, la portion initiale en tirets orange et la proposition en vert. **C** cadre les deux variantes. Le test de comparaison confronte les images obtenues avec **Espace** et le bouton **Voir l’original**, puis vérifie la restitution de l’aperçu au relâchement.
+
+Le rattachement à 30 m a trouvé une correspondance pour les 11,57 km de la trace VTT, les 24,46 km de la boucle de Foix et les 23,32 km du parcours enduro de l’Hérault. Ces distances mesurent la couverture du tracé d’origine. La géométrie proposée peut varier. La boucle de Foix recalée mesure par exemple 24,42 km.
+
+Un contrôle supplémentaire a porté sur 972 opérations avec relecture de l’export dans le lecteur C++, dont 225 effectuées au voisinage des étapes de la boucle de Foix. Il vérifie la longueur, les repères et la continuité des indices à l’intérieur de chaque tronçon. Les lecteurs indépendants `GpxUtilities` et `RouteImporter` d’OsmAnd ont aussi relu 23 fichiers et 2 334 segments de guidage. Les essais incluent une alternance vélo, moto et vélo ainsi que le nom, le groupe, l’icône et la forme d’un repère libre. Ces lecteurs servent uniquement au contrôle externe. L’ouverture et le guidage dans l’application du téléphone restent à vérifier.
 
 ## Historique de la session
 
@@ -34,16 +210,14 @@ Les chevrons sont placés en pixels à l’écran. Le contrôle vérifie les qua
 
 Sur cette boucle de 1 141 points, le placement des chevrons seul a pris 0,12 ms en médiane et 0,18 ms au 95ᵉ percentile. La mesure porte sur 201 vues de 1 081 × 667 pixels avec trois niveaux de zoom d’amplitude, hors projection des coordonnées, dessin et présentation OpenGL.
 
-La [fenêtre de réglage](chemins-autorises.png) montre un exemple de préférences VTT. Les cases sont exclusives. La mémorisation séparée du VTT et de l’enduro, l’annulation de la fenêtre et la réinitialisation ont été testées dans une configuration temporaire. La carte et la légende emploient la même définition des traits. Le contrôle de rendu vérifie aussi le retour à l’image initiale après plusieurs changements rapides de lecture.
+Les mesures suivantes ont été réalisées entre le départ et l’arrivée. Elles portent sur les catégories retirées de la liste de routage.
 
-| Calcul complet sur les OBF locaux | Réglage initial | Classe réservée au glissement | Nouveau trajet |
+| Calcul sur les OBF locaux | Réglage initial | Classe décochée | Nouveau trajet |
 |---|---:|---|---:|
 | VTT en Ariège | 11,57 km | G5, soit environ 1 075 m sur la référence | 10,13 km sans G5 |
-| Enduro dans l’Hérault | 23,32 km | G3, soit environ 2 099 m sur la référence | 12,82 km sans G3 |
+| Moto dans l’Hérault | 23,32 km | G3, soit environ 2 099 m sur la référence | 12,82 km sans G3 |
 
-Le calcul privilégie certains chemins et les points sont projetés sur le réseau admissible. Ces distances ne mesurent donc pas à elles seules la qualité du parcours. Les contrôles vérifient les classes de chaque segment.
-
-Dans un autre essai en Ariège, les pistes sans grade sont placées en **Exception**. La proposition entre deux bornes les évite. En [tirant la trace](exception.png) vers le même passage, le moteur les utilise et signale la catégorie à vérifier. On décoche ensuite les sentiers. Un glissement directement sur un sentier permet encore de l’emprunter et de rejoindre les tronçons nécessaires de cette classe. Après relâchement, les règles ordinaires restent actives. Ctrl+Z restitue le GPX initial.
+Les points sont projetés sur le réseau admissible. Ces distances ne mesurent donc pas à elles seules la qualité du parcours. Les contrôles vérifient les classes de chaque segment. Dans la version 0.3.0, les pistes sans grade décochées restent exclues pendant un glissement. Une voie décochée sous le pointeur provoque un avertissement.
 
 ## Raccords du glissement et accès privés
 
@@ -51,7 +225,7 @@ Dans un autre essai en Ariège, les pistes sans grade sont placées en **Excepti
 
 Le test d’Ariège part d’un calcul VTT de 2,59 km sur des voies sans balise d’accès privé. En tirant la trace sur un sentier marqué `access=private`, la proposition passe à 0,88 km. La fiche signale l’accès privé, les hachures suivent le tracé et les attributs du segment sont relus dans le GPX. En recalculant la même portion entre ses deux bornes, sans tirer le tracé, on retrouve le trajet de 2,59 km. Ces essais de logiciel ne vérifient aucune autorisation de circulation.
 
-En enduro dans l’Hérault, une borne automatique située sur une piste écartée du calcul est rapprochée du point saisi, en laissant le reste de la trace intact. Quand la souris vise directement la piste, la borne d’origine redevient utilisable. En revenant à la position précédente, les mêmes règles et le même raccord sont retrouvés. Si les deux bornes ont été choisies manuellement, elles restent fixes et le message précise le numéro du repère trop éloigné.
+En Moto dans l’Hérault, un raccord automatique trop éloigné peut être rapproché de la prise, dans la portion initiale uniquement. Les bornes manuelles restent fixes. En cas d’échec, le message précise quel raccord pose problème.
 
 Une série complémentaire de 107 gestes simulés sur une trace GPS locale a donné 104 propositions valides contre 89 avant modification. Les 10 erreurs de raccord ont disparu sur cet échantillon. Les trois refus restants concernent des positions de souris situées à plus de 30 m du réseau au zoom testé. La trace d’essai personnelle est conservée hors du projet.
 
@@ -160,7 +334,7 @@ Ces écarts sont arrondis au millimètre supérieur. Les segments, les consignes
 
 En enduro dans l’Hérault, l’accès moto est à vérifier en particulier sur 9,19 km. Les deux points demandés se trouvent à 237 et 94 m du réseau retenu. En Ariège, la destination est à 117 m. Les traits de raccord restent hors de la trace exportée. Ces parcours sont des essais techniques sans vérification sur place. Vérifier les restrictions et panneaux pour l’ensemble d’une sortie moto.
 
-## Autres contrôles
+## Autres contrôles de la première version
 
 - Qt Test a rapporté 93 réussites, zéro échec et zéro cas ignoré, dans le dossier de développement puis dans une copie reconstruite à partir du paquet. Le contrôle distinct des textures OpenGL a réussi dans les deux cas. L’archive est accompagnée d’une empreinte SHA-256 dans le dossier `paquets/`.
 - La fermeture de la fenêtre pendant un glissement a été vérifiée avant le relâchement du bouton. La carte abandonne le geste avant que Qt ne désactive la fenêtre. La suite complète a aussi réussi avec AddressSanitizer et UndefinedBehaviorSanitizer, détection des fuites désactivée.
@@ -177,8 +351,10 @@ Depuis le dossier de développement, avec les cartes affichées dans **Ctrl+G**,
 
 ```sh
 make test-qt
+QT_QPA_PLATFORM=offscreen qt/build/offroad-testedit
+QT_QPA_PLATFORM=offscreen qt/build/offroad-testworkshop
 ./qt/build/offroad-testtexture
-QT_QPA_PLATFORM=offscreen qt/build/offroad-tests traceDirection trailClasses trailAccess trailLegendMap trailRoute trailPreferences trailDragOnly enduroException earlyOptions
+QT_QPA_PLATFORM=offscreen qt/build/offroad-tests traceDirection trailClasses trailAccess trailLegendMap trailRoute trailPreferences trailRulesDuringDrag earlyOptions
 QT_QPA_PLATFORM=offscreen qt/build/offroad-tests pointedProfiles privateRouting privateMap privateGesture dragGapMessages
 QT_QPA_PLATFORM=offscreen qt/build/offroad-tests openGLRequired animatedZoom rapidZoom zoomInterruptions
 QT_QPA_PLATFORM=offscreen qt/build/offroad-tests occitanie references multiLeg

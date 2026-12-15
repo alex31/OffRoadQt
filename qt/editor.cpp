@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "planner.h"
 #include "style.h"
+#include "tracepanel.h"
+#include <QComboBox>
 #include <QMessageBox>
 #include <QScrollBar>
+#include <QTabBar>
 
 namespace offroad {
 Snapshot Planner::snapshot() const {
@@ -36,6 +39,8 @@ void Planner::updateDraft(bool keep) {
     saved = std::make_shared<Draft>(Draft{draftState(), previousSelections, nextSelections});
 }
 void Planner::syncHistory() {
+    if (tracePanel && (tracePanel->active() || (tracePanel->unifiedPointer() && tracePanel->hasGrip())))
+        tracePanel->remember();
     updateDraft(true);
     changes.sync(snapshot());
 }
@@ -51,9 +56,14 @@ void Planner::restoreState(const Snapshot &s, bool reframe) {
         directions->verticalScrollBar()->setValue(s.scroll);
     }
     map->flash({});
+    if (tracePanel->active() ||
+        (tracePanel->unifiedPointer() && changes.current().cursor && changes.current().cursor->mode == 0))
+        tracePanel->resume();
 }
 
 void Planner::history(bool previous) {
+    if (tracePanel->active() && tracePanel->history(previous))
+        return;
     if (live) {
         cancelDrag();
         return;
@@ -122,8 +132,8 @@ void Planner::setupEditor(QVBoxLayout *layout) {
     box->setSpacing(10);
     auto *anchors = new QHBoxLayout;
     anchors->setSpacing(5);
-    startMark = button("1   Début", "", "outline", "Placer ou déplacer la première borne");
-    endMark = button("2   Fin", "", "outline", "Placer ou déplacer la deuxième borne");
+    startMark = button("A   Début", "", "outline", "Placer ou déplacer la première borne");
+    endMark = button("B   Fin", "", "outline", "Placer ou déplacer la deuxième borne");
     startMark->setObjectName("startMark");
     endMark->setObjectName("endMark");
     for (auto *b : {startMark, endMark}) {
@@ -142,7 +152,7 @@ void Planner::setupEditor(QVBoxLayout *layout) {
     resetSelection =
         button(" Recommencer", "undo", "plain", "Effacer les bornes et les passages de cette proposition");
     resetSelection->setObjectName("resetPortion");
-    cancelEdit = button("Annuler l’édition", "", "outline", "Abandonner ce brouillon et ses bornes");
+    cancelEdit = button("Abandonner le brouillon", "", "outline", "Abandonner ce brouillon et ses bornes");
     cancelEdit->setObjectName("cancelEdit");
     applyEdit =
         button(" Appliquer la modification", "check", "primary", "Remplacer uniquement la portion en orange");
@@ -226,8 +236,24 @@ void Planner::previewRange(Portion range, Options options) {
     calculate();
 }
 void Planner::toggleEdit() {
-    if (!result || result->airLine)
+    if (!result || result->airLine || result->length() < 1.)
         return;
+    std::optional<Portion> selected;
+    const auto leaving = selection;
+    auto activeOptions = plan.options;
+    if (tracePanel->active() || (tracePanel->unifiedPointer() && tracePanel->hasGrip())) {
+        if (tracePanel->active())
+            activeOptions = tracePanel->routingOptions();
+        if (tracePanel->multiple()) {
+            map->flash("Ctrl+E utilise deux bornes. Utilisez R pour traiter toutes les plages.");
+            return;
+        }
+        auto range = tracePanel->selectedRange();
+        if ((tracePanel->desktop || tracePanel->unifiedPointer()) && !tracePanel->pendingEdit() &&
+            range.first >= 0 && range.first < range.last)
+            selected = Portion{double(range.first), double(range.last), {}};
+        tracePanel->open(false);
+    }
     if (live && live->released()) {
         // Le bouton a déjà été relâché. Laisser la fusion enregistrer son
         // unique modification, même si Ctrl+E arrive avant la fin du calcul.
@@ -244,8 +270,11 @@ void Planner::toggleEdit() {
             openHistory();
         invalidatePreview();
         selection = Portion{};
-        portionOptions = plan.options;
-        if (const auto &draft = changes.current().draft) {
+        portionOptions = activeOptions;
+        if (const auto &draft = changes.current().draft;
+            draft && (!selected || (qRound(draft->state.selection.start) == selected->start &&
+                                    qRound(draft->state.selection.finish) == selected->finish))) {
+            selected.reset();
             selection = draft->state.selection;
             portionOptions = draft->state.options;
             proposal = draft->state.proposal;
@@ -258,6 +287,12 @@ void Planner::toggleEdit() {
         map->setFocus();
     }
     refresh();
+    if (selected && selection)
+        newSelection(*selected);
+    if (leaving && leaving->complete() && tracePanel->unifiedPointer()) {
+        tracePanel->selectRange(qRound(leaving->start), qRound(leaving->finish), false);
+        tracePanel->remember();
+    }
 }
 void Planner::newSelection(Portion value) {
     if (!selection || !result)
@@ -271,6 +306,8 @@ void Planner::newSelection(Portion value) {
         }
     }
     if (*selection != value) {
+        if (useProject)
+            changes.markChanged();
         previousSelections.push_back(draftState());
         nextSelections.clear();
         selection = std::move(value);
@@ -350,7 +387,7 @@ void Planner::removeHandle(int i) {
 
 void Planner::updateEditor() {
     bool active = bool(selection);
-    sectionTitle->setText(active ? "Modifier la trace" : "Itinéraire");
+    sectionTitle->setText(active ? "Passages entre A et B" : "Itinéraire");
     boundaries->setVisible(active);
     comparison->setVisible(active);
     resetSelection->setVisible(active);
@@ -379,8 +416,8 @@ void Planner::updateEditor() {
     map->setPlan(std::move(handles), false);
     map->setPortion(s, proposal.detour);
     chart->range(from, to);
-    startMark->setText(first ? "1    " + km(from) : "1    Début");
-    endMark->setText(ready ? "2    " + km(to) : "2    Fin");
+    startMark->setText(first ? "A    " + km(from) : "A    Début");
+    endMark->setText(ready ? "B    " + km(to) : "B    Fin");
     startMark->setChecked(!first || armed == 0);
     endMark->setChecked(first && (armed == 1 || (!ready && armed != 0)));
     endMark->setEnabled(first);
@@ -464,7 +501,8 @@ void Planner::updateEditor() {
 }
 
 bool Planner::canDragTrace() const {
-    return result && !result->airLine && !working && !detached && (selection || directDrag);
+    return result && result->length() >= 1. && !result->airLine && !working && !detached &&
+           (selection || directDrag || (tracePanel && tracePanel->active() && !tracePanel->unifiedPointer()));
 }
 
 void Planner::startDrag(TraceHit hit) {
@@ -474,9 +512,59 @@ void Planner::startDrag(TraceHit hit) {
     }
     const auto &v = map->view();
     auto options = selection ? portionOptions : plan.options;
+    auto range = selection;
+    if (tracePanel->unifiedPointer()) {
+        if (tracePanel->active())
+            options = tracePanel->routingOptions();
+        applyRoutingRules(options);
+        auto bounds = tracePanel->pinned();
+        std::optional<TracePart> limits;
+        for (auto s : bounds)
+            if (s.first < s.last && hit.at >= s.first && hit.at <= s.last) {
+                limits = s;
+                break;
+            }
+        if (!bounds.empty() && !limits) {
+            map->setLiveRoute(nullptr);
+            map->flash("Tirez le trait entre les bornes ou appuyez sur Échap pour les libérer.");
+            return;
+        }
+        try {
+            if (hit.marker >= 0)
+                limits = passageBounds(*result, hit.marker, limits);
+            else if (limits) {
+                // Ne déplacer que la liaison saisie. Les étapes déjà
+                // imposées à l'intérieur de la plage restent fixes.
+                for (auto id : routePassages(*result)) {
+                    if (id < hit.at)
+                        limits->first = std::max(limits->first, id);
+                    if (id > hit.at)
+                        limits->last = std::min(limits->last, id);
+                }
+            }
+        } catch (const Error &e) {
+            map->setLiveRoute(nullptr);
+            map->flash(QString::fromUtf8(e.what()));
+            return;
+        }
+        if (limits)
+            range = Portion{double(limits->first), double(limits->last), {}};
+    } else if (tracePanel->active()) {
+        options = tracePanel->routingOptions();
+        for (auto s : tracePanel->selectedRanges())
+            if (s.first < s.last && hit.at >= s.first && hit.at <= s.last) {
+                range = Portion{double(s.first), double(s.last), {}};
+                break;
+            }
+        if (tracePanel->multiple() && !range) {
+            map->setLiveRoute(nullptr);
+            map->flash("Tirez le trait dans l’une des plages sélectionnées.");
+            return;
+        }
+    }
     try {
-        auto section = dragSection(*result, hit, metresPerUnit(v.center.y) / pixels(v.zoom), options,
-                                   selection, proposal.detour);
+        auto section = dragSection(*result, hit, metresPerUnit(v.center.y) / pixels(v.zoom), options, range,
+                                   proposal.detour);
         live = new LiveRoute(maps, result, section, options, this);
         connect(live, &LiveRoute::updated, this, [this] {
             const auto &part = live->portion();
@@ -525,6 +613,8 @@ void Planner::completeDrag() {
     const auto classes = live->preview()->reviewClasses;
     const bool adjusted = live->adjusted();
     cancelDrag();
+    if (tracePanel->unifiedPointer() || tracePanel->active())
+        tracePanel->remember();
     selection = std::move(part);
     portionOptions = std::move(options);
     proposal = std::move(change);
@@ -546,6 +636,12 @@ void Planner::completeDrag() {
 void Planner::applyProposal(bool dragged) {
     if (!result || !selection || !proposal.track || !proposal.detour || working)
         return;
+    const auto edited = *selection;
+    const auto current = tracePanel->point;
+    auto bounds = tracePanel->pinned();
+    if (!dragged && edited.complete() && width() >= 1500 && height() >= 980)
+        bounds = {{int(std::ceil(edited.start)), int(std::floor(edited.finish))}};
+    const int shift = proposal.shift;
     auto before = snapshot();
     auto state = afterDetour(before, *selection, proposal.track, proposal.shift, portionOptions);
     changes.sync(std::move(before));
@@ -558,6 +654,14 @@ void Planner::applyProposal(bool dragged) {
     plan = std::move(state.plan);
     showTrack(std::move(state.track), false);
     notes = std::move(state.notes);
+    if (tracePanel->unifiedPointer()) {
+        tracePanel->restoreRanges(
+            bounds, [&](int i) { return i <= edited.start    ? i
+                                        : i >= edited.finish ? i + shift
+                                                             : -1; },
+            current);
+        tracePanel->remember();
+    }
     map->flash("Portion modifiée · Ctrl+Z pour annuler · Ctrl+S pour exporter");
 }
 } // namespace offroad

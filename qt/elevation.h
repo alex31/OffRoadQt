@@ -3,10 +3,12 @@
 #include "track.h"
 
 namespace offroad {
-// Relevé destiné au dessin. Une estimation sur la carte ne remplace jamais
-// une mesure du GPX et ne fait pas partie des données exportées dans ce GPX.
+// Les estimations restent dans le profil jusqu’à une demande explicite de copie.
 struct ElevationProfile {
     std::vector<double> heights;
+    std::vector<quint8> terrainStep;
+    size_t fromTerrain = 0, completable = 0;
+    int resolution(size_t i) const { return i < terrainStep.size() ? terrainStep[i] : 0; }
     double minimum = missing, maximum = missing;
     double up = 0, down = 0, covered = 0;
     size_t estimated = 0, unknown = 0;
@@ -15,5 +17,6 @@ struct ElevationProfile {
 };
 
 std::vector<double> roadHeights(const Road &road);
-ElevationProfile elevationProfile(const Track &track, const Atlas *maps = nullptr, const Stop &cancel = {});
+ElevationProfile elevationProfile(const Track &track, const Atlas *maps = nullptr, const Stop &cancel = {},
+                                  const QString &terrainPath = {}, bool preferTerrain = false);
 } // namespace offroad

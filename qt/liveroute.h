@@ -43,7 +43,7 @@ class LiveRoute final : public QObject {
     const Portion &portion() const { return accepted; }
     size_t viaIndex() const { return section.index; }
     bool released() const { return dropped; }
-    bool usesException() const { return valid && !valid->reviewClasses.isEmpty(); }
+    bool needsReview() const { return valid && !valid->reviewClasses.isEmpty(); }
     bool adjusted() const { return adapted; }
     int shift() const { return delta; }
     const QString &error() const { return message; }

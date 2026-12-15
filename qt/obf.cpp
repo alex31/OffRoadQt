@@ -312,7 +312,7 @@ Strings readStrings(Cursor in) {
     return values;
 }
 void names(Cursor in, const Rules &table, const Strings &strings, QString &name, QString &ref,
-           QString *ele = nullptr) {
+           QString *ele = nullptr, QString *download = nullptr) {
     while (in.more()) {
         auto &key = rule(table, in.number())->key;
         size_t n = in.number();
@@ -322,6 +322,8 @@ void names(Cursor in, const Rules &table, const Strings &strings, QString &name,
             name = strings[n];
         if (key == "ref")
             ref = strings[n];
+        if (download && key == "download_name")
+            *download = strings[n];
         if (ele && key == "ele")
             *ele = strings[n];
     }
@@ -722,7 +724,8 @@ void Obf::features(const Block &b, Bounds view, const FeatureSink &sink) {
                 appendTags(in.bytes(), *b.rules, item.tags);
                 break;
             case 10:
-                names(in.bytes(), *b.rules, strings, item.name, item.ref, &item.elevation);
+                names(in.bytes(), *b.rules, strings, item.name, item.ref, &item.elevation,
+                      &item.downloadName);
                 break;
             case 12:
                 item.id = base + in.delta();
@@ -890,6 +893,8 @@ std::vector<Place> Atlas::find(const QString &query, XY near, int limit) const {
             }))
             continue;
         result.push_back(m.place);
+        if (!m.source->basemap && !m.source->levels.empty())
+            result.back().sourceFile = m.source->fileName;
         if (int(result.size()) >= limit)
             break;
     }

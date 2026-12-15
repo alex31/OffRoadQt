@@ -75,10 +75,6 @@ void changeRules(Planner &w, bool fromMenu, bool save, const QStringList &action
             auto *b = d->findChild<QAbstractButton *>(name);
             QVERIFY2(b && b->isVisible() && b->isEnabled(), qPrintable(name));
             QTest::mouseClick(b, Qt::LeftButton);
-            if (name.startsWith("exception_") && b->isChecked()) {
-                auto peer = d->findChild<QCheckBox *>("general_" + name.mid(10));
-                QVERIFY(peer && !peer->isChecked());
-            }
         }
         auto *end = d->findChild<QPushButton *>(save ? "applyTrailRules" : "cancelTrailRules");
         QVERIFY(end);
@@ -132,7 +128,7 @@ class Checks : public QObject {
         auto dir = tmp.filePath("chemin avec espaces");
         auto launcher = installDesktop(dir, "/tmp/OffRoad Qt/offroad-qt");
         auto data = read(launcher);
-        QVERIFY(data.contains("Exec=\"/tmp/OffRoad Qt/offroad-qt\" %f"));
+        QVERIFY(data.contains("Exec=\"/tmp/OffRoad Qt/offroad-qt\" %F"));
         QCOMPARE(installDesktop(dir, "/tmp/OffRoad Qt/offroad-qt"), launcher);
         auto checker = QStandardPaths::findExecutable("desktop-file-validate");
         if (!checker.isEmpty())
@@ -275,12 +271,13 @@ class Checks : public QObject {
                 QVERIFY(pen.color().isValid() && pen.widthF() > 0);
                 TrailRules preferences;
                 QCOMPARE(preferences.use(view(tags)), TrailUse::General);
-                preferences.set(scale, j, TrailUse::Exception);
-                QCOMPARE(preferences.use(view(tags)), TrailUse::Exception);
-                QCOMPARE(preferences.forDrag().use(view(tags)), TrailUse::General);
-                QCOMPARE(TrailRules::load(preferences.save()), preferences);
                 preferences.set(scale, j, TrailUse::Excluded);
-                QCOMPARE(preferences.forDrag().use(view(tags)), TrailUse::Excluded);
+                QCOMPARE(preferences.use(view(tags)), TrailUse::Excluded);
+                const auto legacy = QString("%1/%2/drag").arg(g.key, c.value);
+                auto converted = TrailRules::load({legacy});
+                QCOMPARE(converted, preferences);
+                QCOMPARE(converted.excludedCount(), 1);
+                QVERIFY(converted.save().front().endsWith("/off"));
                 QCOMPARE(TrailRules::load(preferences.save()), preferences);
             }
         }
@@ -288,16 +285,17 @@ class Checks : public QObject {
             {"highway", "track"}, {"tracktype", "grade4"}, {"mtb:scale", "4;3"}, {"smoothness", "bad"}};
         QCOMPARE(trailLevel(view(mixed), TrailScale::Mtb), 5);
         TrailRules rules;
-        rules.set(TrailScale::Tracks, 4, TrailUse::Exception);
+        rules.set(TrailScale::Tracks, 4, TrailUse::Excluded);
         rules.set(TrailScale::Mtb, 5, TrailUse::Excluded);
-        QCOMPARE(rules.forDrag().use(view(mixed)), TrailUse::Excluded);
+        QCOMPARE(rules.use(view(mixed)), TrailUse::Excluded);
         rules.set(TrailScale::Mtb, 5, TrailUse::General);
-        QCOMPARE(rules.use(view(mixed)), TrailUse::Exception);
-        QCOMPARE(rules.forDrag().use(view(mixed)), TrailUse::General);
+        QCOMPARE(rules.use(view(mixed)), TrailUse::Excluded);
         mixed[0].value = "path";
-        QCOMPARE(rules.use(view(mixed)), TrailUse::Exception);
+        QCOMPARE(rules.use(view(mixed)), TrailUse::Excluded);
+        rules.set(TrailScale::Tracks, 4, TrailUse::General);
+        QCOMPARE(rules.use(view(mixed)), TrailUse::General);
         rules.set(TrailScale::Tracks, 6, TrailUse::Excluded);
-        QCOMPARE(rules.forDrag().use(view(mixed)), TrailUse::Excluded);
+        QCOMPARE(rules.use(view(mixed)), TrailUse::Excluded);
         mixed[0].value = "track";
         mixed[1].value = "grade6";
         QCOMPARE(trailLevel(view(mixed), TrailScale::Tracks), 0);
@@ -310,18 +308,20 @@ class Checks : public QObject {
     void trailAccess() {
         for (auto mode : {"vtt", "enduro"}) {
             Options o{mode, true};
-            o.paths.set(TrailScale::Tracks, 3, TrailUse::Exception);
+            o.paths.set(TrailScale::Tracks, 3, TrailUse::Excluded);
             o.paths.set(TrailScale::Tracks, 4, TrailUse::Excluded);
-            o.paths.set(TrailScale::Tracks, 6, TrailUse::Exception);
+            o.paths.set(TrailScale::Tracks, 6, TrailUse::Excluded);
             Profile normal(o);
-            o.paths = o.paths.forDrag();
-            Profile dragged(o);
             Rules track{{"highway", "track"}, {"tracktype", "grade3"}};
-            QVERIFY(!normal.travel(view(track)).allowed());
-            QVERIFY(dragged.travel(view(track)).allowed());
-            track[1].value = "grade4";
-            QVERIFY(!dragged.travel(view(track)).allowed());
-            track[1].value = "grade3";
+            for (auto use : {RoutingUse::Normal, RoutingUse::Drag, RoutingUse::Pointed}) {
+                for (const auto &grade : {"grade3", "grade4"}) {
+                    track[1].value = grade;
+                    QVERIFY(!normal.travel(view(track), use).allowed());
+                }
+            }
+            track[1].value = "grade2";
+            Profile dragged(o);
+            QVERIFY(dragged.travel(view(track), RoutingUse::Drag).allowed());
             for (auto key : {"access", "vehicle", QString(mode) == "vtt" ? "bicycle" : "motorcycle"}) {
                 auto denied = track;
                 denied.push_back({key, "private"});
@@ -361,10 +361,11 @@ class Checks : public QObject {
         auto line = sample->path;
         bool tooltip = false;
         TrailRules rules;
-        rules.set(TrailScale::Tracks, 3, TrailUse::Exception);
+        rules.set(TrailScale::Tracks, 3, TrailUse::Excluded);
         for (int i = 1; i < line.size(); ++i)
             if (map.trailInfo((line[i - 1] + line[i]) * .5).contains("G3")) {
-                QVERIFY(map.trailInfo((line[i - 1] + line[i]) * .5, rules).contains("Exception"));
+                QVERIFY(
+                    map.trailInfo((line[i - 1] + line[i]) * .5, rules).contains("Exclu de tous les calculs"));
                 tooltip = true;
             }
         QVERIFY(tooltip);
@@ -401,7 +402,7 @@ class Checks : public QObject {
             Options options{t.mode};
             // Exclure les pistes de grade 5 en Ariège, de grade 3 dans l'Hérault.
             int grade = bike ? 5 : 3;
-            options.paths.set(TrailScale::Tracks, grade, TrailUse::Exception);
+            options.paths.set(TrailScale::Tracks, grade, TrailUse::Excluded);
             auto holds = [&](const Track &result) {
                 return std::any_of(result.sections.begin(), result.sections.end(), [grade](auto &s) {
                     return trailLevel(view(s.tags), TrailScale::Tracks) == grade;
@@ -413,8 +414,8 @@ class Checks : public QObject {
             RoutingSession session(atlas, options);
             QVERIFY(!holds(session.calculate(stops)));
             QVERIFY(holds(route(*atlas, stops, Options{t.mode})));
-            options.paths.set(TrailScale::Tracks, grade, TrailUse::Excluded);
-            QCOMPARE(gpx(route(*atlas, stops, options)), gpx(normal));
+            options.paths.set(TrailScale::Tracks, grade, TrailUse::General);
+            QVERIFY(holds(route(*atlas, stops, options)));
         }
     }
     void earlyOptions() {
@@ -445,22 +446,22 @@ class Checks : public QObject {
             QVERIFY(QTest::qWaitForWindowExposed(&w));
             QTRY_VERIFY_WITH_TIMEOUT(w.canvas()->ready(), 10000);
             auto original = w.draft();
-            changeRules(w, true, false, {"exception_tracktype_grade5"});
+            changeRules(w, true, false, {"general_tracktype_grade5"});
             QCOMPARE(w.draft(), original);
             changeRules(w, true, true,
-                        {"exception_tracktype_grade5", "general_tracktype_grade4", "scale_mtb:scale",
-                         "exception_mtb:scale_3"});
+                        {"general_tracktype_grade5", "general_tracktype_grade4", "scale_mtb:scale",
+                         "general_mtb:scale_3"});
             auto &o = w.draft().options;
-            QCOMPARE(o.paths.get(TrailScale::Tracks, 5), TrailUse::Exception);
+            QCOMPARE(o.paths.get(TrailScale::Tracks, 5), TrailUse::Excluded);
             QCOMPARE(o.paths.get(TrailScale::Tracks, 4), TrailUse::Excluded);
-            QCOMPARE(o.paths.get(TrailScale::Mtb, 4), TrailUse::Exception);
+            QCOMPARE(o.paths.get(TrailScale::Mtb, 4), TrailUse::Excluded);
             QTest::keyClick(&w, Qt::Key_F7);
             QCOMPARE(o.mode, QString("enduro"));
             QCOMPARE(o.paths, TrailRules{});
-            changeRules(w, false, true, {"exception_tracktype_grade3"});
-            QCOMPARE(o.paths.get(TrailScale::Tracks, 3), TrailUse::Exception);
+            changeRules(w, false, true, {"general_tracktype_grade3"});
+            QCOMPARE(o.paths.get(TrailScale::Tracks, 3), TrailUse::Excluded);
             QTest::keyClick(&w, Qt::Key_F6);
-            QCOMPARE(o.paths.get(TrailScale::Tracks, 5), TrailUse::Exception);
+            QCOMPARE(o.paths.get(TrailScale::Tracks, 5), TrailUse::Excluded);
             QCOMPARE(o.paths.get(TrailScale::Tracks, 3), TrailUse::General);
             w.canvas()->setTrailScale(TrailScale::Mtb);
             QVERIFY(w.close());
@@ -472,22 +473,22 @@ class Checks : public QObject {
             QTRY_VERIFY_WITH_TIMEOUT(w.canvas()->ready(), 10000);
             auto &o = w.draft().options;
             QCOMPARE(w.canvas()->view().scale, TrailScale::Mtb);
-            QCOMPARE(o.paths.get(TrailScale::Tracks, 5), TrailUse::Exception);
-            QCOMPARE(o.paths.get(TrailScale::Mtb, 4), TrailUse::Exception);
+            QCOMPARE(o.paths.get(TrailScale::Tracks, 5), TrailUse::Excluded);
+            QCOMPARE(o.paths.get(TrailScale::Mtb, 4), TrailUse::Excluded);
             changeRules(w, false, false, {"resetTrailRules"});
-            QCOMPARE(o.paths.get(TrailScale::Tracks, 5), TrailUse::Exception);
+            QCOMPARE(o.paths.get(TrailScale::Tracks, 5), TrailUse::Excluded);
             changeRules(w, false, true, {"resetTrailRules"});
             QCOMPARE(o.paths, TrailRules{});
             QTest::keyClick(&w, Qt::Key_F7);
-            QCOMPARE(o.paths.get(TrailScale::Tracks, 3), TrailUse::Exception);
+            QCOMPARE(o.paths.get(TrailScale::Tracks, 3), TrailUse::Excluded);
             QVERIFY(w.close());
         }
         conf.sync();
-        QVERIFY(!conf.contains("chemins/vtt"));
+        QVERIFY(conf.value("chemins/vtt").toStringList().isEmpty());
         QVERIFY(conf.contains("chemins/enduro"));
     }
 
-    void trailDragOnly() {
+    void trailRulesDuringDrag() {
         if (obf("ariege").isEmpty())
             QSKIP("Ariège absente");
         const auto original = read(TEST_ROOT "/demonstration/vtt-ariege.gpx");
@@ -513,7 +514,7 @@ class Checks : public QObject {
         w.previewRange(section.part, Options{});
         QTRY_VERIFY_WITH_TIMEOUT(!w.calculating(), 10000);
         QVERIFY(w.preview() && hasUnknown(*w.preview()));
-        changeRules(w, true, true, {"exception_tracktype_unknown"});
+        changeRules(w, true, true, {"general_tracktype_unknown"});
         QVERIFY(!w.preview());
         QCOMPARE(gpx(*w.current()), original);
         w.calculate();
@@ -526,13 +527,13 @@ class Checks : public QObject {
         QTest::mousePress(m, Qt::LeftButton, {}, origin);
         QTest::mouseMove(m, goal, 1);
         QTRY_VERIFY_WITH_TIMEOUT(w.preview(), 5000);
-        QVERIFY(hasUnknown(*w.preview()));
+        QVERIFY(!hasUnknown(*w.preview()));
         auto live = w.findChild<LiveRoute *>();
-        QVERIFY(live && live->usesException());
+        QVERIFY(live && !live->needsReview());
         QTest::mouseRelease(m, Qt::LeftButton, {}, goal);
         QTRY_VERIFY_WITH_TIMEOUT(!w.calculating(), 10000);
         QVERIFY(w.isWindowModified());
-        QCOMPARE(w.draft().options.paths.get(TrailScale::Tracks, 0), TrailUse::Exception);
+        QCOMPARE(w.draft().options.paths.get(TrailScale::Tracks, 0), TrailUse::Excluded);
         QTest::keyClick(&w, Qt::Key_Z, Qt::ControlModifier);
         QCOMPARE(gpx(*w.current()), original);
         w.previewRange(section.part, Options{});
@@ -541,51 +542,27 @@ class Checks : public QObject {
         QTest::keyClick(&w, Qt::Key_E, Qt::ControlModifier);
         changeRules(w, true, true, {"general_tracktype_path"});
         QCOMPARE(w.draft().options.paths.get(TrailScale::Tracks, 6), TrailUse::Excluded);
-        // Le chemin sous la souris peut être imposé même s'il est décoché.
-        // Ici il faut aussi retrouver ses raccords sur d'autres voies "path".
+        // Même placé sur le sentier, le pointeur ne doit pas modifier le filtre.
         QSignalSpy failure(&w, &Planner::failed);
         QTest::mousePress(m, Qt::LeftButton, {}, origin);
         QTest::mouseMove(m, goal, 1);
-        QTRY_VERIFY_WITH_TIMEOUT(w.preview(), 5000);
-        QVERIFY(w.preview()->reviewClasses.contains("Sentier"));
-        QVERIFY(distance(w.preview()->points[w.preview()->stops.at(1)].geo,
-                         unproject(camera.worldPoint(goal))) < 5.);
         QTest::mouseRelease(m, Qt::LeftButton, {}, goal);
         QTRY_VERIFY_WITH_TIMEOUT(!w.calculating(), 10000);
-        QCOMPARE(failure.size(), 0);
-        QVERIFY(w.current()->warning().contains("Catégorie à vérifier"));
+        QCOMPARE(failure.size(), 1);
+        QVERIFY(failure.front().front().toString().contains("décoché"));
         QCOMPARE(w.draft().options.paths.get(TrailScale::Tracks, 6), TrailUse::Excluded);
-        auto &current = *w.current();
-        int delta = int(current.points.size()) - int(base.points.size());
-        auto independent =
-            reroute(*atlas, current, {300. + delta, 400. + delta, {base.points[440].geo}}, Options{});
-        QCOMPARE(independent.updated.reviewClasses, current.reviewClasses);
-        auto ordinary = reroute(*atlas, independent.updated, {0, 240. + delta, {}}, Options{});
-        QVERIFY(ordinary.updated.reviewClasses.empty());
-        QTest::keyClick(&w, Qt::Key_Z, Qt::ControlModifier);
         QCOMPARE(gpx(*w.current()), original);
     }
-    void enduroException() {
+    void motoFiltered() {
         if (obf("herault").isEmpty())
             QSKIP("Hérault absent");
         auto t =
             std::make_shared<const Track>(importGpx(read(TEST_ROOT "/demonstration/enduro-herault.gpx")));
         Options o{"enduro"};
-        o.paths.set(TrailScale::Tracks, 0, TrailUse::Exception);
+        o.paths.set(TrailScale::Tracks, 0, TrailUse::Excluded);
         auto section = dragSection(*t, {243.}, 1.73, o);
         section.part.via.front() = t->points[250].geo;
         QVERIFY_EXCEPTION_THROWN(calculateDetour(*atlas, *t, section.part, o), Error);
-        LiveRoute drag(atlas, t, section, o, nullptr);
-        QSignalSpy done(&drag, &LiveRoute::finished);
-        drag.move(section.part.via.front(), false);
-        QTRY_VERIFY_WITH_TIMEOUT(drag.preview(), 5000);
-        QVERIFY(drag.usesException());
-        drag.move(section.part.via.front(), true);
-        QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, 10000);
-        QVERIFY2(drag.result(), qPrintable(drag.error()));
-        QCOMPARE(drag.options(), o);
-        QVERIFY_EXCEPTION_THROWN(calculateDetour(*atlas, *t, section.part, o), Error);
-        o.paths.set(TrailScale::Tracks, 0, TrailUse::Excluded);
         // Le point mobile est sur une rue, le raccord de sortie sur une piste
         // exclue. Raccourcir la portion et préserver la suite du GPX.
         LiveRoute automatic(atlas, t, section, o, nullptr);
@@ -596,20 +573,20 @@ class Checks : public QObject {
         auto shortened = automatic.portion();
         QCOMPARE(shortened.start, section.part.start);
         QVERIFY(shortened.finish > 243 && shortened.finish < section.part.finish);
-        QVERIFY(!automatic.usesException());
+        QVERIFY(!automatic.needsReview());
         for (const auto &s : automatic.preview()->sections)
             QVERIFY(o.paths.use(view(s.tags)) != TrailUse::Excluded);
-        // Pointer ensuite la piste elle-même permet de retrouver la borne
-        // initiale. La dérogation ne doit pas rester dans le cache du geste.
+        // Le dernier calcul valide reste disponible, sans restaurer
+        // la portion interdite, même après un survol de la piste exclue.
         automatic.move(t->points[300].geo, false);
-        QTRY_VERIFY_WITH_TIMEOUT(automatic.usesException(), 5000);
-        QCOMPARE(automatic.portion().finish, section.part.finish);
-        QVERIFY(!automatic.adjusted());
+        QTRY_VERIFY_WITH_TIMEOUT(automatic.error().contains("décoché"), 5000);
+        QVERIFY(automatic.adjusted());
+        QCOMPARE(automatic.portion(), shortened);
         automatic.move(section.part.via.front(), true);
         QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 10000);
         QVERIFY2(automatic.result(), qPrintable(automatic.error()));
         QCOMPARE(automatic.portion(), shortened);
-        QVERIFY(!automatic.usesException());
+        QVERIFY(!automatic.needsReview());
         for (int i = int(std::ceil(shortened.finish)); i < int(t->points.size()); ++i)
             QCOMPARE(automatic.result()->points[i + automatic.shift()].geo, t->points[i].geo);
 
@@ -633,11 +610,13 @@ class Checks : public QObject {
             Rules gravel{{"highway", "track"}, {"tracktype", "grade5"}, {"oneway", "yes"}};
             QVERIFY(!profile.travel(view(gravel)).allowed());
             QVERIFY(!profile.travel(view(gravel), RoutingUse::Drag).allowed());
+            QVERIFY(!profile.travel(view(gravel), RoutingUse::Pointed).allowed());
+            gravel.push_back({"access", "private"});
+            QVERIFY(!profile.travel(view(gravel), RoutingUse::Pointed).allowed());
+            gravel[1].value = "grade2";
             auto forced = profile.travel(view(gravel), RoutingUse::Pointed);
             QVERIFY(forced.allowed() && forced.review);
             QCOMPARE(forced.direction, 1);
-            gravel.push_back({"access", "private"});
-            QVERIFY(profile.travel(view(gravel), RoutingUse::Pointed).allowed());
             for (auto key : {"vehicle", QString(mode) == "enduro" ? "motor_vehicle" : "bicycle"}) {
                 auto no = gravel;
                 no.push_back({key, "no"});
@@ -722,6 +701,9 @@ class Checks : public QObject {
         QVERIFY(map.error.isEmpty());
         QVERIFY(map.trailInfo(v.middle()).contains("Accès privé"));
         QVERIFY(red(map.image) > 500);
+        map.setSubdued(true);
+        QVERIFY(red(map.image) > 500);
+        QVERIFY(map.trailInfo(v.middle()).contains("Accès privé"));
         v.trails = false;
         QVERIFY(red(render(*atlas, v).image) > 500);
         v.zoom = 11;
@@ -949,6 +931,7 @@ class Checks : public QObject {
         auto p = project({43.6, 1.44});
         auto hits = atlas->find("Capitole, Toulouse", p);
         QVERIFY(!hits.empty());
+        QVERIFY(hits.front().sourceFile.contains("haute-garonne"));
         QVERIFY(distance(unproject(hits.front().xy), Geo{43.6045, 1.444}) < 250);
         auto house = atlas->find("10 rue de Metz, Toulouse", p);
         QVERIFY(!house.empty());
@@ -2393,6 +2376,29 @@ class Checks : public QObject {
         QCOMPARE(gpx(*w.current()), xml);
     }
 
+    void explicitViewAfterLoad() {
+        Planner w(atlas, false);
+        w.resize(1600, 1200);
+        w.show();
+        auto *m = w.canvas();
+        QTRY_VERIFY_WITH_TIMEOUT(m->ready(), 10000);
+        const auto src = importGpx(read(TEST_ROOT "/demonstration/vtt-ariege.gpx"));
+        w.openTrack(src);
+        QVERIFY(!m->ready());
+        auto chosen = src.points[195].geo;
+        m->locate(chosen, 16.);
+        QTRY_VERIFY_WITH_TIMEOUT(m->ready(), 10000);
+        QCOMPARE(m->view().zoom, 16.);
+        QCOMPARE(m->view().center, project(chosen));
+        // Le même ordre doit être respecté pour un lot de GPX.
+        w.openFiles(
+            {TEST_ROOT "/demonstration/vtt-ariege.gpx", TEST_ROOT "/demonstration/qt/boucle-foix.gpx"});
+        QVERIFY(!m->ready());
+        m->locate(chosen, 17.);
+        QTRY_VERIFY_WITH_TIMEOUT(m->ready(), 10000);
+        QCOMPARE(m->view().zoom, 17.);
+        QCOMPARE(m->view().center, project(chosen));
+    }
     void liveCalculatedRoute() {
         if (obf("haute-garonne").isEmpty())
             QSKIP("Haute-Garonne absente");
@@ -2411,6 +2417,8 @@ class Checks : public QObject {
         auto m = w.canvas();
         m->locate(initial->points[81].geo, 16);
         QTRY_VERIFY(m->ready());
+        QCOMPARE(m->view().zoom, 16.);
+        QCOMPARE(m->view().center, project(initial->points[81].geo));
         auto start = m->view().middle().toPoint();
         auto target = start + QPoint(160, -120);
         QTest::mousePress(m, Qt::LeftButton, {}, start);
@@ -2859,7 +2867,7 @@ class Checks : public QObject {
         QCOMPARE(gpx(*w.current()), raw);
         QTest::keyClick(&w, Qt::Key_E, Qt::ControlModifier);
         QTRY_VERIFY_WITH_TIMEOUT(w.canvas()->ready(), 10000);
-        changeRules(w, true, true, {"exception_tracktype_grade5"});
+        changeRules(w, true, true, {"general_tracktype_grade5"});
         QTest::keyClick(&w, Qt::Key_E, Qt::ControlModifier);
         QVERIFY(w.editing() && !w.preview());
         QCOMPARE(*w.selectedPortion(), part);

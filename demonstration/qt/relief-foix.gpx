@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="OffRoad Qt" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk>
+    <name>Foix · exercice de lecture du relief</name>
+    <desc>Trois positions sans altitude pour tester le modèle de terrain. Ne pas utiliser pour naviguer.</desc>
+    <trkseg>
+      <trkpt lat="42.963" lon="1.606"/>
+      <trkpt lat="42.963" lon="1.611"/>
+      <trkpt lat="42.968" lon="1.612"/>
+    </trkseg>
+  </trk>
+</gpx>

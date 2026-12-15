@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "liveroute.h"
+#include "trackedit.h"
 #include <QtConcurrentRun>
 
 namespace offroad {
@@ -14,7 +15,7 @@ Portion localSpan(const Track &t, double at, double radius, int marker) {
     while (right + 1 < int(t.points.size()) && !t.points[right + 1].newPart &&
            t.points[right].metres - pivot.metres < radius)
         ++right;
-    for (int i : t.stops) {
+    for (int i : routePassages(t)) {
         if (i == marker)
             continue;
         if (i < at)

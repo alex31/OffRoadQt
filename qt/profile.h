@@ -11,11 +11,17 @@ struct Options {
     bool avoidFords = false, avoidFerries = false, avoidTolls = false, avoidMotorways = false;
     bool avoidStairs = false, avoidUnpaved = false;
     TrailRules paths{};
+    QSet<quint64> avoidedWays{}; // Identifiants de voies OSM (sans les bits de découpage OBF).
+    bool shortest = false;
     bool operator==(const Options &) const = default;
 };
+// Conserver la clé historique "enduro" pour les projets et les préférences.
 QString mobileProfile(const QString &mode);
+QString offroadKeyword(const QString &mode);
+QString profileForKeyword(const QString &key);
 QString modeLabel(const QString &mode);
-inline const QStringList modes{"car", "bicycle", "pedestrian", "motorcycle", "truck", "vtt", "enduro"};
+inline const QStringList modes{"car",   "bicycle", "pedestrian", "motorcycle",
+                               "truck", "vtt",     "enduro",     "rando"};
 bool ford(const Tags &tags);
 bool prohibited(QByteArrayView value);
 // Le contexte du geste n'est jamais enregistré dans les options du profil.
@@ -46,10 +52,15 @@ class Profile {
     TrailRules paths;
     bool filterPaths;
     QString profile;
+    QSet<quint64> excluded;
     float speedMin = 0, speedDefault = 0, speedMax = 0;
 
   public:
     explicit Profile(const Options &options);
+    bool avoids(quint64 obfId) const { return !excluded.isEmpty() && excluded.contains(obfId >> 6); }
+    bool excludesTrail(const Tags &tags) const {
+        return filterPaths && paths.use(tags) == TrailUse::Excluded;
+    }
     Travel travel(const Tags &tags, RoutingUse use = RoutingUse::Normal) const;
     float obstacle(const Tags &tags, RoutingUse use = RoutingUse::Normal) const;
     float delay(const Tags &tags) const { return std::max(0.f, evaluate(tags)[Delay]); }

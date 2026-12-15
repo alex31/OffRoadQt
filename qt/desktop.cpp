@@ -39,11 +39,12 @@ QString installDesktop(const QString &dataHome, const QString &executable) {
         throw Error("Création des dossiers d’applications impossible.");
     if (!QFileInfo::exists(icon))
         writeFile(icon, image);
-    QByteArray text = "[Desktop Entry]\nType=Application\nName=OffRoad Qt — VTT et enduro\n"
-                      "Comment=Préparer des parcours hors ligne et imprimer un roadbook\nExec=\"" +
-                      executable.toUtf8() + "\" %f\nIcon=" + icon.toUtf8() +
-                      "\nTerminal=false\nCategories=Utility;Maps;\n"
-                      "Keywords=OsmAnd;OffRoad;Cartes;GPX;VTT;Enduro;Roadbook;\nX-OffRoad-Qt=true\n";
+    QByteArray text =
+        "[Desktop Entry]\nType=Application\nName=OffRoad Qt — VTT, moto et randonnée\n"
+        "Comment=Préparer des parcours hors ligne et imprimer un roadbook\nExec=\"" +
+        executable.toUtf8() + "\" %F\nIcon=" + icon.toUtf8() +
+        "\nTerminal=false\nCategories=Utility;Maps;\n"
+        "Keywords=OsmAnd;OffRoad;Cartes;GPX;VTT;Enduro;Moto;Randonnée;Roadbook;\nX-OffRoad-Qt=true\n";
     writeFile(launcher, text);
     return launcher;
 }

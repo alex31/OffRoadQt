@@ -170,7 +170,7 @@ void drawBook(QPagedPaintDevice &device, const Track &track, const QStringList &
 } // namespace
 
 void saveGpx(const QString &path, const Track &track, bool replace) {
-    auto data = gpx(track);
+    auto data = mobileGpx(track);
     if (track.original.isEmpty()) {
         auto check = importGpx(data);
         if (track.sections.size() != check.sections.size() || track.stops != check.stops ||

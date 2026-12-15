@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "circuit.h"
 #include "elevation.h"
 #include <deque>
 #include <map>
@@ -8,16 +9,12 @@
 
 namespace offroad {
 namespace {
-struct NoConnection : Error {
-    using Error::Error;
-};
 struct Snap {
     double gap = 1001;
     XY p;
     quint64 way = 0;
     int before = -1;
     double fraction = 0;
-    std::optional<TrailGrades> pointedGrades{};
 };
 struct Way {
     Road data;
@@ -49,6 +46,16 @@ struct Piece {
     int exit = 0;
 };
 using Path = std::vector<Piece>;
+using Reservations = std::unordered_map<CircuitEdge, size_t, CircuitEdge::Hash>;
+using Penalties = std::unordered_map<CircuitEdge, int, CircuitEdge::Hash>;
+struct CircuitLeg {
+    const Reservations &used;
+    const Penalties &prices;
+    const Path &before;
+    const Path &after;
+    bool diagnose = false;
+    const Counterflow *other = nullptr;
+};
 
 struct Nearby;
 class Network {
@@ -57,9 +64,10 @@ class Network {
     Nearby *cache = nullptr;
     std::optional<DragRouting> drag;
     std::optional<quint64> pointed;
-    std::optional<TrailGrades> selectedClass;
     std::unordered_set<unsigned> visited;
     const Profile profile;
+    const bool shortest;
+    RouteBias bias;
     std::deque<Way> ways;
     std::unordered_set<quint64> known;
     std::unordered_set<const Block *> loaded;
@@ -83,20 +91,25 @@ class Network {
     }
     bool canTurn(const Way *from, const Way *viaFrom, const Way *to, int head) const;
     double penalty(int state, int out, int step) const;
-    Path solve(XY start, XY end);
+    bool isolatedEnd(XY start, XY end, const CircuitLeg *leg);
+    Path solve(XY start, XY end, const CircuitLeg *leg = nullptr);
+    std::vector<Path> connectLoop();
+    std::optional<size_t> forbiddenTurn(const std::vector<Path> &paths) const;
+    std::vector<Path> circuitPaths(const std::vector<Geo> &points);
     void roundabouts(Path &path) const;
-    std::optional<Snap> projectStop(Geo at, double before, double after, bool pick = false) const;
+    std::optional<Snap> projectStop(Geo at, double before, double after, bool pick = false,
+                                    std::vector<Geo> *alternatives = nullptr) const;
     std::vector<Snap> locate(const std::vector<Geo> &stops);
 
   public:
     Network(const Atlas &atlas, const Options &options, const Stop &stop);
     const Profile &vehicle() const { return profile; }
-    const std::optional<TrailGrades> &pointedClass() const { return selectedClass; }
-    void restart(Nearby &nearby, const Stop &stop, const std::optional<DragRouting> &gesture) {
+    void restart(Nearby &nearby, const Stop &stop, const std::optional<DragRouting> &gesture,
+                 RouteBias guide) {
+        bias = std::move(guide);
         cancel = stop;
         drag = gesture;
         pointed.reset();
-        selectedClass.reset();
         cache = &nearby;
         ways.clear();
         known.clear();
@@ -114,11 +127,16 @@ class Network {
             return std::numeric_limits<double>::infinity();
         return distance(candidate, unproject(snap->p));
     }
+    std::vector<Geo> projections(Geo at) const {
+        std::vector<Geo> result;
+        projectStop(at, 0, 0, false, &result);
+        return result;
+    }
     std::vector<Path> connect(const std::vector<Geo> &points, Track &result);
 };
 
 Network::Network(const Atlas &atlas, const Options &options, const Stop &stop)
-    : maps(atlas), cancel(stop), profile(options) {
+    : maps(atlas), cancel(stop), profile(options), shortest(options.shortest) {
     // Index léger des feuilles OBF. Les routes ne sont décodées que pendant l'exploration.
     for (auto &file : maps.files)
         for (auto &block : file->roads) {
@@ -146,6 +164,7 @@ struct Nearby {
         double rank;
     };
     std::vector<Choice> choices;
+    std::unique_ptr<CircuitCore> circuit;
     using Neighbours = std::unordered_multimap<quint64, XY>;
     Neighbours out, in;
     void add(XY a, XY b) {
@@ -189,18 +208,21 @@ struct Nearby {
     using Bucket = std::vector<IndexedWay>;
     std::unordered_map<const Block *, Bucket> blocks;
     std::unordered_set<quint64> indexed;
-    void read(const Block &b, const Profile &profile, RoutingUse use) {
+    void read(const Block &b, const Profile &profile, RoutingUse use,
+              std::vector<std::pair<XY, XY>> *arcs = nullptr, const Bounds &area = {}) {
         if (blocks.contains(&b))
             return;
         Bucket bucket;
         Obf::ways(b, [&](Road &&road) {
-            if (!indexed.insert(road.id).second)
+            if (profile.avoids(road.id) || !indexed.insert(road.id).second)
                 return;
             auto travel = profile.travel(road.tags, use);
             bool onlyPointed = !travel.allowed();
             if (onlyPointed && use == RoutingUse::Drag)
                 travel = profile.travel(road.tags, RoutingUse::Pointed);
-            if (!travel.allowed())
+            // Garder les voies décochées dans le cache du geste pour
+            // expliquer le refus. Elles ne doivent jamais alimenter le graphe.
+            if (!travel.allowed() && (use != RoutingUse::Drag || !profile.excludesTrail(road.tags)))
                 return;
             auto &w = bucket.emplace_back(IndexedWay{std::move(road), travel, {}, {}, onlyPointed});
             for (auto &node : w.road.nodes)
@@ -213,10 +235,19 @@ struct Nearby {
                 w.bounds.include(dest);
                 if (onlyPointed || a == dest || w.barrier(i - 1) || w.barrier(i))
                     continue;
-                if (travel.direction >= 0)
-                    add(a, dest);
-                if (travel.direction <= 0)
-                    add(dest, a);
+                if (arcs) {
+                    if (area.contains(a) && area.contains(dest)) {
+                        if (travel.direction >= 0)
+                            arcs->emplace_back(a, dest);
+                        if (travel.direction <= 0)
+                            arcs->emplace_back(dest, a);
+                    }
+                } else if (!circuit) {
+                    if (travel.direction >= 0)
+                        add(a, dest);
+                    if (travel.direction <= 0)
+                        add(dest, a);
+                }
             }
         });
         blocks.emplace(&b, std::move(bucket));
@@ -226,6 +257,7 @@ struct Nearby {
                                     double after, double radius, std::optional<quint64> pointed,
                                     bool pick = false) {
         choices.clear();
+        double excludedDistance = std::numeric_limits<double>::infinity();
         Bounds region = Bounds::around(p, radius * 1.01);
         for (auto *bucket : area)
             for (auto &w : *bucket) {
@@ -237,7 +269,7 @@ struct Nearby {
                 Snap best;
                 for (int i = 1; i < int(line.size()); ++i) {
                     XY a = line[i - 1], b = line[i];
-                    if (a == b)
+                    if (a == b || (circuit && (!circuit->contains(a) || !circuit->contains(b))))
                         continue;
                     double f = fraction(p, a, b);
                     XY q = interpolate(a, b, f);
@@ -249,20 +281,28 @@ struct Nearby {
                 }
                 if (best.before < 0)
                     continue;
-                if (pick && w.onlyPointed)
-                    best.pointedGrades.emplace(w.road.tags);
+                if (!w.travel.allowed()) {
+                    if (pick)
+                        excludedDistance = std::min(excludedDistance, best.gap);
+                    continue;
+                }
                 double rank =
                     pick ? best.gap : std::hypot(best.gap, 5.) * (w.road.tags.has("tunnel", "yes") ? 2 : 1);
                 choices.push_back({best, line[best.before], line[best.before + 1], w.travel.direction, rank});
             }
         std::sort(choices.begin(), choices.end(), [](auto &a, auto &b) { return a.rank < b.rank; });
+        // Une voie admise au même carrefour reste utilisable. Ne pas
+        // rabattre le pointeur sur un chemin parallèle à l'insu de l'utilisateur.
+        if (pick && std::isfinite(excludedDistance) &&
+            (choices.empty() || excludedDistance + .5 < choices.front().snap.gap))
+            throw Error("Chemin décoché pour ce profil · Vérifiez Chemins autorisés.");
         if (pick && !choices.empty())
             return choices.front().snap;
         for (auto &c : choices) {
             if (radius < 1000 && c.rank > radius)
                 break;
-            if ((!before || reaches(c, true, std::min(550., before * .35))) &&
-                (!after || reaches(c, false, std::min(550., after * .35))))
+            if (circuit || ((!before || reaches(c, true, std::min(550., before * .35))) &&
+                            (!after || reaches(c, false, std::min(550., after * .35)))))
                 return c.snap;
         }
         if (radius == 1000 && !choices.empty())
@@ -271,7 +311,8 @@ struct Nearby {
     }
 };
 
-std::optional<Snap> Network::projectStop(Geo at, double before, double after, bool pick) const {
+std::optional<Snap> Network::projectStop(Geo at, double before, double after, bool pick,
+                                         std::vector<Geo> *alternatives) const {
     check();
     XY p = project(at);
     auto box = Bounds::around(p, 1700);
@@ -291,6 +332,20 @@ std::optional<Snap> Network::projectStop(Geo at, double before, double after, bo
             area.push_back(&nearby.blocks.at(&b));
         }
     }
+    if (alternatives) {
+        nearby.projectNear(p, area, 0, 0, 1000., {});
+        // Sur un chemin isolé, plusieurs arcs adjacents donnent souvent
+        // le même point. Présenter des raccords géographiquement distincts.
+        for (auto &choice : nearby.choices) {
+            auto q = unproject(choice.snap.p);
+            if (std::none_of(alternatives->begin(), alternatives->end(),
+                             [&](Geo old) { return distance(old, q) < 12.; }))
+                alternatives->push_back(q);
+            if (alternatives->size() >= 8)
+                break;
+        }
+        return {};
+    }
     if (pick)
         if (auto hit = nearby.projectNear(p, area, before, after, drag->pickRadius, {}, true))
             return hit;
@@ -301,7 +356,7 @@ std::optional<Snap> Network::projectStop(Geo at, double before, double after, bo
 }
 
 std::vector<Snap> Network::locate(const std::vector<Geo> &stops) {
-    auto snap = [&](size_t i, bool pick) {
+    auto snap = [&](size_t i, bool pick) -> std::optional<Snap> {
         double before = i ? distance(stops[i], stops[i - 1]) : 0.;
         double after = i + 1 < stops.size() ? distance(stops[i], stops[i + 1]) : 0.;
         return projectStop(stops[i], before, after, pick);
@@ -320,7 +375,6 @@ std::vector<Snap> Network::locate(const std::vector<Geo> &stops) {
                             .arg(decimal(cursor->gap), decimal(drag->tolerance)));
         if (cursor->gap <= drag->pickRadius) {
             pointed = cursor->way;
-            selectedClass = cursor->pointedGrades;
         }
     }
     std::vector<Snap> result;
@@ -330,8 +384,14 @@ std::vector<Snap> Network::locate(const std::vector<Geo> &stops) {
             result.emplace_back();
             continue;
         }
+        if (!best && cache && cache->circuit)
+            throw RouteFailure(index, false,
+                               QString("Étape %1 · aucun raccord à la boucle à moins de 1 km. Rapprochez "
+                                       "l’étape d’un carrefour.")
+                                   .arg(index + 1));
         if (!best)
-            throw Error(
+            throw RouteFailure(
+                index, false,
                 QString(
                     "Point %1 · aucune voie utilisable à moins de 1 km. Vérifiez le profil et les cartes.")
                     .arg(index + 1));
@@ -350,7 +410,7 @@ std::vector<Snap> Network::locate(const std::vector<Geo> &stops) {
 }
 
 void Network::add(Road &&r, const Travel *evaluated) {
-    if (!known.insert(r.id).second)
+    if (profile.avoids(r.id) || !known.insert(r.id).second)
         return;
     auto use = drag ? RoutingUse::Drag : RoutingUse::Normal;
     auto travel = evaluated ? *evaluated : profile.travel(r.tags, use);
@@ -358,11 +418,14 @@ void Network::add(Road &&r, const Travel *evaluated) {
         travel = profile.travel(r.tags, RoutingUse::Pointed);
     if (!travel.allowed())
         return;
+    auto *core = cache ? cache->circuit.get() : nullptr;
+    if (core && std::none_of(r.line.begin(), r.line.end(), [&](XY p) { return core->contains(p); }))
+        return;
     // Un même point projeté pour l'arrivée d'un tronçon et le départ du suivant.
     // Les insertions en ordre inverse conservent les indices de la géométrie d'origine.
     std::vector<const Snap *> extra;
     for (auto &s : snaps)
-        if (s.way == r.id)
+        if (s.before >= 0 && s.way == r.id)
             extra.push_back(&s);
     std::sort(extra.begin(), extra.end(), [](auto a, auto b) {
         return a->before != b->before ? a->before > b->before : a->fraction > b->fraction;
@@ -389,6 +452,11 @@ void Network::add(Road &&r, const Travel *evaluated) {
     }
     for (auto &n : way.data.nodes)
         vertices[start + n.index].delay = profile.obstacle(n.tags, use);
+    if (core)
+        for (size_t i = 0; i < line.size(); ++i)
+            if (!core->contains(line[i]) &&
+                std::none_of(extra.begin(), extra.end(), [&](const Snap *s) { return s->p == line[i]; }))
+                vertices[start + i].delay = -1;
 }
 
 void Network::loadBlock(const Block &b) {
@@ -401,7 +469,7 @@ void Network::loadBlock(const Block &b) {
             // Les sommets projetés de la requête ne doivent jamais se
             // retrouver dans la géométrie mémorisée.
             for (auto &w : bucket->second)
-                if (!w.onlyPointed || w.road.id == pointed)
+                if (w.travel.allowed() && (!w.onlyPointed || w.road.id == pointed))
                     add(Road(w.road), &w.travel);
             return;
         }
@@ -467,9 +535,47 @@ double Network::penalty(int state, int out, int step) const {
     return delta;
 }
 
+// Avant d'explorer toute la région pour atteindre une impasse isolée,
+// remonter les arêtes depuis l'arrivée. On ne conclut qu'en épuisant sa
+// composante, même en ignorant les interdictions de tourner.
+bool Network::isolatedEnd(XY start, XY end, const CircuitLeg *leg) {
+    std::unordered_set<quint64> seen{end.key()};
+    std::vector<XY> queue{end};
+    for (size_t i = 0; i < queue.size(); ++i) {
+        if (i >= 4096)
+            return false;
+        if (i % 128 == 0)
+            check();
+        auto here = queue[i];
+        if (here == start)
+            return false;
+        load(here);
+        auto it = heads.find(here.key());
+        if (it == heads.end())
+            continue;
+        for (int v = it->second; v >= 0; v = vertices[v].next) {
+            auto *way = vertices[v].way;
+            if (vertices[v].delay < 0)
+                continue;
+            for (int step : {-1, 1}) {
+                const int next = v + step;
+                if (next < way->start || next >= way->start + int(way->data.line.size()) ||
+                    way->travel.direction * step > 0 || vertices[next].delay < 0)
+                    continue;
+                auto p = coord(next);
+                if (leg && !leg->diagnose && leg->used.contains(CircuitEdge(here, p)))
+                    continue;
+                if (seen.insert(p.key()).second)
+                    queue.push_back(p);
+            }
+        }
+    }
+    return true;
+}
+
 // A* sur les arcs orientés. L'état conserve la voie d'arrivée pour les restrictions
 // de carrefour. Deux lignes qui se croisent sans sommet commun restent indépendantes.
-Path Network::solve(XY start, XY end) {
+Path Network::solve(XY start, XY end, const CircuitLeg *leg) {
     if (start == end)
         return {};
     load(start);
@@ -501,8 +607,15 @@ Path Network::solve(XY start, XY end) {
         int edge = edgeOf(state);
         if (!(++iterations % 1024))
             check();
+        if (iterations == 2048 && isolatedEnd(start, end, leg))
+            return {};
         XY p = edge < 0 ? start : coord(edge / 2);
         if (p == end) {
+            if (leg && !leg->after.empty() && edge >= 0) {
+                const auto *via = state < -1 ? adjusted[-state - 2].viaFrom : nullptr;
+                if (!canTurn(vertices[edge / 2].way, via, leg->after.front().way, heads.at(p.key())))
+                    continue;
+            }
             Path path;
             for (int cursor = state; cursor != -1; cursor = labelOf(cursor).previous) {
                 int s = edgeOf(cursor);
@@ -524,8 +637,14 @@ Path Network::solve(XY start, XY end) {
         auto it = heads.find(p.key());
         if (it == heads.end())
             continue;
-        const Way *from = edge < 0 ? nullptr : vertices[edge / 2].way;
         const Way *via = state < -1 ? adjusted[-state - 2].viaFrom : nullptr;
+        if (edge < 0 && leg && !leg->before.empty()) {
+            const auto &last = leg->before.back();
+            edge = 2 * (last.way->start + last.to) + (last.to > last.from);
+            if (leg->before.size() > 1)
+                via = leg->before[leg->before.size() - 2].way;
+        }
+        const Way *from = edge < 0 ? nullptr : vertices[edge / 2].way;
         for (int v = it->second; v >= 0; v = vertices[v].next) {
             const Way *way = vertices[v].way;
             if (vertices[v].delay < 0)
@@ -547,17 +666,41 @@ Path Network::solve(XY start, XY end) {
                     continue;
                 if (from && v == edge / 2 && ((edge & 1) != (step > 0)))
                     continue;
+                double extra = 1.;
+                if (leg) {
+                    const CircuitEdge link(p, coord(next));
+                    if (leg->used.contains(link)) {
+                        if (!leg->diagnose)
+                            continue;
+                        extra += 16.;
+                    }
+                    if (leg->other)
+                        extra += leg->other->penalty(p, coord(next));
+                    if (!leg->prices.empty()) {
+                        auto it = leg->prices.find(link);
+                        if (it != leg->prices.end())
+                            extra += it->second;
+                    }
+                }
                 int id = stateOf(2 * next + (step > 0), nextVia);
+                // La recherche en mètres conserve exactement le même graphe orienté,
+                // les interdictions de virage, les obstacles et les exclusions du projet.
+                double length = extra * vertices[std::max(next, v)].length;
+                // La préférence de forme pénalise uniquement des arcs déjà
+                // admis. Le minimum 1 préserve la borne inférieure de A*.
+                if (bias)
+                    length *= std::max(1., bias(interpolate(p, coord(next), .5)));
                 double candidate =
-                    cost + vertices[std::max(next, v)].length / way->travel.effective + vertices[next].delay;
+                    cost + (shortest ? length : length / way->travel.effective + vertices[next].delay);
                 if (candidate >= labelOf(id).cost)
                     continue;
-                if (from)
+                if (from && !shortest)
                     candidate += penalty(edge, v, step);
                 if (candidate >= labelOf(id).cost)
                     continue;
                 labelOf(id) = {candidate, state};
-                double lower = distance(coord(next), end) / profile.maxSpeed();
+                double lower = shortest ? distance(coord(next), end) * .999
+                                        : distance(coord(next), end) / profile.maxSpeed();
                 queue.push({candidate + lower, candidate, id});
             }
         }
@@ -604,26 +747,198 @@ void Network::roundabouts(Path &path) const {
 
 std::vector<Path> Network::connect(const std::vector<Geo> &points, Track &result) {
     snaps = locate(points);
-    for (auto s : snaps)
-        result.offsets.push_back(s.gap);
+    const bool loop = cache && cache->circuit;
+    if (loop && points.front() != points.back())
+        throw Error("Circuit ouvert.");
     auto large = grid.find(0xffffffff);
     if (large != grid.end())
         for (auto *b : large->second)
             loadBlock(*b);
     std::vector<Path> paths;
+    if (loop)
+        paths = circuitPaths(points);
+    for (const auto &s : snaps)
+        result.offsets.push_back(s.gap);
+    if (loop)
+        return paths;
     for (size_t i = 1; i < snaps.size(); ++i) {
         auto a = snaps[i - 1].p, b = snaps[i].p;
         if (distance(a, b) < 1)
-            throw Error(QString("Les points %1 et %2 sont confondus sur le réseau.").arg(i).arg(i + 1));
+            throw RouteFailure(
+                i, true, QString("Les points %1 et %2 sont confondus sur le réseau.").arg(i).arg(i + 1));
         auto path = solve(a, b);
         if (path.empty())
-            throw NoConnection(
+            throw RouteFailure(
+                i, true,
                 QString("Aucun trajet entre les points %1 et %2. Vérifiez les cartes et les restrictions.")
                     .arg(i)
                     .arg(i + 1));
         paths.push_back(std::move(path));
     }
     return paths;
+}
+
+std::vector<Path> Network::circuitPaths(const std::vector<Geo> &points) {
+    // Une étape centrale répétée doit se projeter à l'identique sur
+    // tous ses passages. Les candidats sont des sommets déjà présents
+    // dans le réseau et ne nécessitent donc aucune insertion de point.
+    struct Meeting {
+        std::vector<size_t> positions;
+        std::vector<XY> choices;
+    };
+    std::vector<Meeting> meetings;
+    const auto count = points.size() - 1;
+    for (size_t i = 0; i < count; ++i) {
+        if (std::find(points.begin(), points.begin() + i, points[i]) != points.begin() + i)
+            continue;
+        Meeting m;
+        for (size_t j = i; j < count; ++j)
+            if (points[j] == points[i])
+                m.positions.push_back(j);
+        if (m.positions.size() < 2)
+            continue;
+        m.choices = cache->circuit->junctions(project(points[i]), m.positions.size());
+        if (m.choices.empty())
+            throw RouteFailure(
+                i, false,
+                "Choisissez un carrefour offrant assez de voies distinctes pour les différentes boucles.");
+        meetings.push_back(std::move(m));
+    }
+    size_t trials = 1;
+    for (auto &m : meetings)
+        trials = std::max(trials, m.choices.size());
+    for (size_t k = 0; k < trials; ++k) {
+        for (auto &m : meetings) {
+            auto p = m.choices[std::min(k, m.choices.size() - 1)];
+            for (auto i : m.positions)
+                snaps[i] = Snap{distance(points[i], unproject(p)), p};
+        }
+        snaps.back() = snaps.front();
+        try {
+            return connectLoop();
+        } catch (const RouteFailure &) {
+            check();
+            if (k + 1 == trials)
+                throw;
+        }
+    }
+    throw Error("Aucun carrefour commun trouvé.");
+}
+
+std::optional<size_t> Network::forbiddenTurn(const std::vector<Path> &paths) const {
+    // Une restriction OSM par voie intermédiaire peut franchir plusieurs
+    // étapes. La recontrôler dans l'ordre du trajet final, y compris si
+    // le calcul avait traité le retour en premier.
+    if (!profile.restrictions)
+        return {};
+    const Way *from = nullptr, *via = nullptr;
+    for (size_t i = 0; i < paths.size(); ++i)
+        for (const auto &part : paths[i]) {
+            if (part.way == from)
+                continue;
+            if (from && !canTurn(from, via, part.way, heads.at(part.way->data.line[part.from].key())))
+                return i;
+            via = from;
+            from = part.way;
+        }
+    return {};
+}
+
+std::vector<Path> Network::connectLoop() {
+    const size_t count = snaps.size() - 1;
+    for (size_t i = 0; i < count; ++i)
+        if (distance(snaps[i].p, snaps[i + 1].p) < 1.)
+            throw RouteFailure(i + 1, true,
+                               QString("Étapes %1 et %2 confondues sur le circuit.").arg(i + 1).arg(i + 2));
+
+    // Réserver chaque tronçon physique dans les deux sens. Si le choix
+    // glouton d'un trajet empêche d'en placer un autre, donner la priorité
+    // au tronçon bloqué. L'ordre des étapes parcourues reste inchangé.
+    auto eachEdge = [](const Path &path, auto visit) {
+        for (const auto &piece : path) {
+            const auto &line = piece.way->data.line;
+            for (int j = std::min(piece.from, piece.to); j < std::max(piece.from, piece.to); ++j)
+                if (line[j] != line[j + 1])
+                    visit(CircuitEdge(line[j], line[j + 1]));
+        }
+    };
+    // Si les étapes sont fixes, chercher quel tronçon du trajet déjà
+    // construit bloque la fermeture. Le calcul à pénalité finie sert
+    // seulement à localiser le conflit, il n'est jamais proposé.
+    std::vector<Penalties> penalties(count);
+    size_t first = 0, failed = 0;
+    const size_t simple = std::min<size_t>(count, 3);
+    // Le premier essai écarte aussi les chaussées parallèles proches.
+    // Les essais suivants conservent l'exclusion stricte des tronçons.
+    const size_t trials = bias ? simple + 1 : simple + 10;
+    for (size_t attempt = 0; attempt < trials; ++attempt) {
+        check();
+        Reservations used;
+        Counterflow counter(snaps.front().p);
+        std::vector<Path> paths(count);
+        bool complete = true;
+        for (size_t k = 0; k < count; ++k) {
+            const auto pass = attempt == 0 ? 0 : attempt <= simple ? attempt - 1 : attempt - simple;
+            const size_t i = (first + (pass % 2 ? count - k : k)) % count;
+            CircuitLeg leg{used, penalties[i], paths[(i + count - 1) % count], paths[(i + 1) % count]};
+            if (attempt == 0 && k > 0)
+                leg.other = &counter;
+            auto &path = paths[i];
+            auto a = snaps[i].p, b = snaps[i + 1].p;
+            path = solve(a, b, &leg);
+            complete = !path.empty();
+            eachEdge(path, [&](CircuitEdge edge) {
+                if (!used.emplace(edge, i).second)
+                    complete = false;
+            });
+            if (complete && attempt == 0 && k + 1 < count) {
+                for (auto &piece : path) {
+                    auto &line = piece.way->data.line;
+                    int step = piece.to > piece.from ? 1 : -1;
+                    for (int j = piece.from; j != piece.to; j += step)
+                        counter.store(line[j], line[j + step]);
+                }
+            }
+            if (!complete) {
+                failed = i;
+                first = i;
+                if (!k && path.empty())
+                    throw RouteFailure(
+                        i + 1, true,
+                        QString("Aucune liaison possible du point %1 au point %2 sur les voies de la boucle.")
+                            .arg(i + 1)
+                            .arg(i + 1 == count ? 1 : i + 2));
+                if (attempt == 0)
+                    first = 0;
+                if (attempt >= simple && k && attempt + 1 < trials) {
+                    Path absent;
+                    const Penalties neutral;
+                    const CircuitLeg diagnostic{used, neutral, absent, absent, true};
+                    auto relaxed = solve(a, b, &diagnostic);
+                    eachEdge(relaxed, [&](CircuitEdge edge) {
+                        // Seul le trajet ayant accaparé le tronçon est
+                        // pénalisé. La voie reste libre pour l'autre trajet.
+                        if (auto owner = used.find(edge); owner != used.end()) {
+                            int &cost = penalties[owner->second][edge];
+                            cost = cost ? std::min(cost * 4, 4096) : 24;
+                        }
+                    });
+                }
+                break;
+            }
+        }
+        if (complete) {
+            auto blocked = forbiddenTurn(paths);
+            if (!blocked)
+                return paths;
+            first = failed = *blocked;
+        }
+    }
+    throw RouteFailure(failed + 1, true,
+                       QString("Boucle sans aller-retour introuvable entre les points %1 et %2. Déplacez une "
+                               "étape ou vérifiez les chemins autorisés.")
+                           .arg(failed + 1)
+                           .arg(failed + 1 == count ? 1 : failed + 2));
 }
 
 Rules copyTags(const Tags &types) {
@@ -705,6 +1020,7 @@ Track compute(Network &network, const Atlas &atlas, const std::vector<Geo> &stop
         throw Error("Carte départementale absente. Ouvrez Cartes pour ajouter un fichier OBF.");
     Track track;
     track.mode = settings.mode;
+    track.activity = activityFor(settings.mode);
     track.name = "OffRoad · " + modeLabel(track.mode);
     for (const auto &leg : network.connect(stops, track)) {
         track.stops.push_back(int(track.points.size()));
@@ -720,46 +1036,57 @@ Track compute(Network &network, const Atlas &atlas, const std::vector<Geo> &stop
 struct RoutingSession::Data {
     Nearby nearby;
     Network network;
-    TrailRules rules;
-    Data(const Atlas &maps, const Options &profile) : network(maps, profile, {}), rules(profile.paths) {}
+    Data(const Atlas &maps, const Options &profile) : network(maps, profile, {}) {}
 };
 
 RoutingSession::RoutingSession(Maps files, Options settings, std::optional<DragRouting> gesture)
     : maps(std::move(files)), options(std::move(settings)), drag(gesture) {}
 RoutingSession::~RoutingSession() = default;
-Track RoutingSession::calculate(const std::vector<Geo> &stops, const Stop &cancel) {
+void RoutingSession::prepareLoop(Bounds area, Geo start, double span, const Stop &cancel) {
+    if (!maps || !maps->routable())
+        throw Error("Chargez une carte routable avant de créer une boucle.");
+    if (drag || !area.valid() || span < 1.)
+        throw Error("Une boucle demande un départ et un passage distincts.");
+    auto next = std::make_unique<Data>(*maps, options);
+    auto &nearby = next->nearby;
+    area = area.expanded(std::clamp(.45 * span, 2750., 8000.) / metresPerUnit(area.center().y));
+    std::vector<std::pair<XY, XY>> edges;
+    for (auto &file : maps->files) {
+        if (!file->coverage.intersects(area))
+            continue;
+        for (auto &b : file->roads) {
+            if (!b.box.intersects(area))
+                continue;
+            if (cancel && cancel())
+                throw Error("Calcul de boucle annulé.");
+            nearby.read(b, next->network.vehicle(), RoutingUse::Normal, &edges, area);
+            if (edges.size() > 2400000)
+                throw Error("Réseau très étendu. Choisissez une boucle plus locale.");
+        }
+    }
+    nearby.circuit = std::make_unique<CircuitCore>(edges, project(start), span, cancel);
+    data = std::move(next);
+}
+Track RoutingSession::calculate(const std::vector<Geo> &stops, const Stop &cancel, RouteBias bias) {
     if (!data)
         data = std::make_unique<Data>(*maps, options);
-    usingConnectors = false;
-    auto run = [&](Data &state, const Options &settings) {
-        if (state.nearby.indexed.size() > 60000)
-            state.nearby = Nearby{};
-        state.network.restart(state.nearby, cancel, drag);
-        return compute(state.network, *maps, stops, settings);
-    };
-    try {
-        return run(*data, options);
-    } catch (const DistantJoin &) {
-        if (!data->network.pointedClass())
-            throw;
-    } catch (const NoConnection &) {
-        if (!data->network.pointedClass())
-            throw;
-    }
-    // Un même sentier est souvent découpé en plusieurs voies OSM. Si la
-    // seule voie visée ne suffit pas, admettre sa classe pour les raccords
-    // de cette portion. Le graphe habituel reste intact pour la souris.
-    auto relaxed = options;
-    relaxed.paths = options.paths.forPointedClass(*data->network.pointedClass());
-    if (!connectors || connectors->rules != relaxed.paths)
-        connectors = std::make_unique<Data>(*maps, relaxed);
-    usingConnectors = true;
-    return run(*connectors, relaxed);
+    if (!data->nearby.circuit && data->nearby.indexed.size() > 60000)
+        data->nearby = Nearby{};
+    data->network.restart(data->nearby, cancel, drag, std::move(bias));
+    return compute(data->network, *maps, stops, options);
+}
+std::vector<Geo> RoutingSession::projections(Geo at, const Stop &cancel) {
+    if (drag)
+        throw Error("La recherche de nouveaux raccords nécessite un recalcul complet.");
+    if (!data)
+        data = std::make_unique<Data>(*maps, options);
+    data->network.restart(data->nearby, cancel, {}, {});
+    return data->network.projections(at);
 }
 double RoutingSession::joinGap(Geo candidate, Geo neighbour, bool first, const Stop &cancel) {
     if (!data || !drag)
         throw Error("Recherche de raccord hors glissement.");
-    return (usingConnectors ? connectors : data)->network.joinGap(candidate, neighbour, first, cancel);
+    return data->network.joinGap(candidate, neighbour, first, cancel);
 }
 Track route(const Atlas &atlas, const std::vector<Geo> &stops, const Options &settings, const Stop &cancel) {
     Network network(atlas, settings, cancel);

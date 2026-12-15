@@ -21,7 +21,7 @@ QString altitudeLabel(double height, int precision) {
 }
 
 void drawElevation(QPainter &p, QRectF rect, const Track &t, const ElevationProfile &profile, int active) {
-    if (t.empty())
+    if (t.empty() || t.length() <= 0)
         return;
     p.save();
     p.translate(rect.topLeft());
@@ -44,7 +44,9 @@ void drawElevation(QPainter &p, QRectF rect, const Track &t, const ElevationProf
     QString title = "Profil";
     if (profile.covered > 0)
         title += QString("     D+ %1 m    D− %2 m").arg(qRound(profile.up)).arg(qRound(profile.down));
-    if (profile.estimated)
+    if (profile.fromTerrain)
+        title += QString("    ·    MNT IGN · %1 points").arg(profile.fromTerrain);
+    else if (profile.estimated)
         title += "    ·    Estimations en pointillés";
     if (profile.available() && profile.partial())
         title += "    ·    Partiel";
@@ -142,7 +144,8 @@ void drawElevation(QPainter &p, QRectF rect, const Track &t, const ElevationProf
                 started = true;
                 continue;
             }
-            bool estimated = !std::isfinite(pt.height) || !std::isfinite(t.points[i - 1].height);
+            bool estimated = !std::isfinite(pt.height) || !std::isfinite(t.points[i - 1].height) ||
+                             profile.resolution(i) || profile.resolution(i - 1);
             if (!path.isEmpty() && estimated != dashed) {
                 auto joint = path.currentPosition();
                 finish();
@@ -210,13 +213,15 @@ void Chart::setTrack(Journey result, Maps maps) {
         *pending = true;
     pending.reset();
     trip = std::move(result);
+    brushStart.reset();
     active = -1;
     range();
     values = trip ? elevationProfile(*trip) : ElevationProfile{};
-    setVisible(bool(trip));
+    setVisible(trip && trip->length() > 0);
     emit profileChanged();
     update();
-    if (!trip || !values.partial() || trip->airLine || !maps || !maps->routable())
+    if (!trip || !values.partial() ||
+        (terrainDirectory.isEmpty() && (trip->airLine || !maps || !maps->routable())))
         return;
     // Le même GPX peut être remplacé, annulé ou rétabli avant la fin
     // de la lecture OBF. Seul le calcul demandé en dernier peut s'afficher.
@@ -234,31 +239,40 @@ void Chart::setTrack(Journey result, Maps maps) {
             update();
         }
     });
-    worker->setFuture(QtConcurrent::run([maps = std::move(maps), source = trip, flag = pending] {
-        try {
-            return elevationProfile(*source, maps.get(), [flag] { return flag->load(); });
-        } catch (const std::exception &) {
-            // Le profil des mesures GPX reste utilisable même sans carte lisible.
-            return ElevationProfile{};
-        }
-    }));
+    worker->setFuture(
+        QtConcurrent::run([maps = std::move(maps), source = trip, flag = pending, dir = terrainDirectory] {
+            try {
+                return elevationProfile(*source, maps.get(), [flag] { return flag->load(); }, dir);
+            } catch (const std::exception &) {
+                // Le profil des mesures GPX reste utilisable même sans carte lisible.
+                return ElevationProfile{};
+            }
+        }));
 }
 void Chart::highlight(int i) {
     active = i;
     update();
 }
 void Chart::range(double left, double right) {
-    if (start == left && finish == right)
+    if (start == left && finish == right && areas.empty())
         return;
+    areas.clear();
     start = left;
     finish = right;
     update();
 }
+void Chart::ranges(Ranges selection) {
+    if (areas == selection && start < 0)
+        return;
+    areas = std::move(selection);
+    start = finish = -1;
+    update();
+}
 void Chart::paintEvent(QPaintEvent *) {
-    if (trip) {
+    if (trip && trip->length() > 0) {
         QPainter painter(this);
         drawElevation(painter, rect(), *trip, values, active);
-        if (start >= 0) {
+        auto band = [&](double start, double finish) {
             auto x = [&](double d) { return leftPad + (width() - leftPad - rightPad) * d / trip->length(); };
             if (finish > start)
                 painter.fillRect(QRectF(x(start), 38, x(finish) - x(start), height() - 67),
@@ -267,7 +281,12 @@ void Chart::paintEvent(QPaintEvent *) {
             for (auto d : {start, finish})
                 if (d >= 0)
                     painter.drawLine(QPointF(x(d), 38), QPointF(x(d), height() - 29));
-        }
+        };
+        if (start >= 0)
+            band(start, finish);
+        for (auto r : areas)
+            if (r.first >= 0 && r.last < int(trip->points.size()))
+                band(trip->points[r.first].metres, trip->points[r.last].metres);
     }
 }
 int Chart::at(double x) const {
@@ -285,13 +304,23 @@ void Chart::mouseMoveEvent(QMouseEvent *e) {
     if (!trip)
         return;
     int i = at(e->position().x());
+    if (brushing && brushStart && e->buttons().testFlag(Qt::LeftButton)) {
+        QToolTip::hideText();
+        if (brushOp == SelectionOp::Replace)
+            emit rangeSelected(*brushStart, i);
+        return;
+    }
     highlight(i);
     const auto &point = trip->points[i];
     QStringList text{km(point.metres)};
     if (std::isfinite(point.height))
-        text << altitudeLabel(point.height, 2);
+        text << altitudeLabel(point.height, 2) +
+                    (point.terrainStep ? QString(" (MNT IGN · pas de %1 m)").arg(point.terrainStep)
+                                       : QString());
     else if (std::isfinite(values.heights[i]))
-        text << altitudeLabel(values.heights[i], 0) + " (estimation de la carte)";
+        text << altitudeLabel(values.heights[i], 1) +
+                    (values.resolution(i) ? QString(" (MNT IGN · pas de %1 m)").arg(values.resolution(i))
+                                          : QString(" (estimation de la carte)"));
     else
         text << "Altitude inconnue";
     for (auto &s : trip->sections)
@@ -309,7 +338,31 @@ void Chart::leaveEvent(QEvent *) {
     emit hoverPoint(-1);
 }
 void Chart::mousePressEvent(QMouseEvent *e) {
-    if (trip && e->button() == Qt::LeftButton)
-        emit selectedPoint(at(e->position().x()));
+    brushOp = SelectionOp::Replace;
+    if (trip && brushing && e->button() == Qt::LeftButton && e->modifiers().testFlag(Qt::ControlModifier) &&
+        (e->modifiers().testFlag(Qt::ShiftModifier) || e->modifiers().testFlag(Qt::AltModifier))) {
+        brushStart = at(e->position().x());
+        brushOp = e->modifiers().testFlag(Qt::AltModifier) ? SelectionOp::Subtract : SelectionOp::Add;
+        return;
+    }
+    if (trip && e->button() == Qt::LeftButton && e->modifiers().testFlag(Qt::ShiftModifier))
+        emit rangePoint(at(e->position().x()));
+    else if (trip && e->button() == Qt::LeftButton) {
+        int index = at(e->position().x());
+        if (brushing)
+            brushStart = index;
+        emit selectedPoint(index);
+    } else if (trip && e->button() == Qt::RightButton)
+        emit pointMenu(at(e->position().x()), e->globalPosition().toPoint());
+}
+void Chart::mouseReleaseEvent(QMouseEvent *e) {
+    if (e->button() != Qt::LeftButton || !brushStart || !trip)
+        return;
+    int from = *brushStart, to = at(e->position().x());
+    brushStart.reset();
+    if (brushing && brushOp != SelectionOp::Replace)
+        emit rangeCombined(from, to, brushOp);
+    else if (brushing && from != to)
+        emit rangeSelected(from, to);
 }
 } // namespace offroad

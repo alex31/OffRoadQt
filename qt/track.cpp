@@ -3,6 +3,21 @@
 #include <QSet>
 
 namespace offroad {
+double recordedKmh(const Track &t, int index) {
+    const auto &pt = t.points.at(index);
+    if (std::isfinite(pt.speed))
+        return pt.speed * 3.6;
+    if (!index || pt.newPart || t.points[index - 1].timeMs < 0 || pt.timeMs <= t.points[index - 1].timeMs)
+        return missing;
+    return (pt.metres - t.points[index - 1].metres) * 3600. / double(pt.timeMs - t.points[index - 1].timeMs);
+}
+QString activityFor(const QString &mode) {
+    static const QHash<QString, QString> activities{
+        {"vtt", "mountain_biking"},  {"enduro", "motorcycling"},    {"rando", "hiking"},
+        {"bicycle", "road_cycling"}, {"pedestrian", "walking"},     {"car", "car"},
+        {"truck", "truck_hgv"},      {"motorcycle", "motorcycling"}};
+    return activities.value(mode);
+}
 Tags view(const Rules &tags) {
     Tags result;
     result.reserve(tags.size());
@@ -188,8 +203,8 @@ void Track::updateTurn(size_t index) {
     addTurn(*this, s, index ? &sections[index - 1] : nullptr);
 }
 void Track::summarize(bool createTurns) {
-    if (points.size() < 2)
-        throw Error("Le trajet doit contenir au moins deux points.");
+    if (points.empty())
+        throw Error("Le trajet doit contenir au moins un point.");
     up = down = withAltitude = seconds = paved = dirt = tracks = trails = uncertain = 0;
     fords = 0;
     privateMetres = 0;
@@ -221,9 +236,13 @@ void Track::summarize(bool createTurns) {
             withAltitude += d;
         }
     }
-    if (length() < .1)
+    // Une extraction GPX peut se limiter aux deux relevés d'un même
+    // changement de profil. Garder les deux mesures et leur ordre.
+    if (length() < .1 && (length() > 0 || original.isEmpty()) &&
+        std::any_of(points.begin() + 1, points.end(), [](auto &p) { return !p.newPart; }))
         throw Error("Le trajet est trop court.");
-    setRow(int(points.size() - 1), "finish");
+    if (points.size() > 1)
+        setRow(int(points.size() - 1), "finish");
     for (auto it = importedTurns.cbegin(); it != importedTurns.cend(); ++it)
         if (it.key() > 0 && it.key() + 1 < int(points.size()))
             setRow(it.key(), it.value());

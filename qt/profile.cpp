@@ -8,10 +8,27 @@ QString mobileProfile(const QString &mode) {
         return "bicycle";
     if (mode == "enduro")
         return "motorcycle";
+    if (mode == "rando")
+        return "pedestrian";
     return mode;
 }
+QString offroadKeyword(const QString &mode) {
+    if (mode == "enduro")
+        return "offroad-moto";
+    if (mode == "vtt" || mode == "rando")
+        return "offroad-" + mode;
+    return {};
+}
+QString profileForKeyword(const QString &key) {
+    if (key == "offroad-moto" || key == "offroad-enduro")
+        return "enduro";
+    if (key == "offroad-vtt" || key == "offroad-rando")
+        return key.mid(8);
+    return {};
+}
 QString modeLabel(const QString &mode) {
-    static const QStringList names{"Voiture", "Vélo", "À pied", "Moto", "Poids lourd", "VTT", "Enduro"};
+    static const QStringList names{"Voiture",     "Vélo", "À pied", "Moto route",
+                                   "Poids lourd", "VTT",  "Moto",   "Rando pédestre"};
     int i = modes.indexOf(mode);
     return i < 0 ? "Trace" : names[i];
 }
@@ -25,11 +42,14 @@ bool prohibited(QByteArrayView v) {
 }
 
 Profile::Profile(const Options &o)
-    : paths(o.paths), filterPaths(paths != TrailRules{}), profile(mobileProfile(o.mode)) {
+    : paths(o.paths), filterPaths(paths != TrailRules{}), profile(mobileProfile(o.mode)),
+      excluded(o.avoidedWays) {
     if (!modes.contains(o.mode))
         throw Error("Profil inconnu.");
     QString base = (profile == "motorcycle" || profile == "truck") ? "car" : profile;
     flags.insert("profile_" + profile);
+    if (o.mode == "rando")
+        flags << "prefer_hiking_routes";
     if (o.mode == "vtt")
         flags << "driving_style_prefer_unpaved" << "avoid_stairs";
     if (o.mode == "enduro")
@@ -190,14 +210,11 @@ bool Profile::forbidden(const Tags &tags, RoutingUse use) const {
 }
 
 Travel Profile::travel(const Tags &tags, RoutingUse use) const {
-    if (forbidden(tags, use))
+    // Une classe décochée est exclue du graphe et des projections, y compris
+    // sur la voie directement visée et lorsque le glissement autorise le privé.
+    if (excludesTrail(tags) || forbidden(tags, use))
         return {};
     if (use == RoutingUse::Pointed && TrailGrades(tags).type < 0)
-        return {};
-    auto category = filterPaths ? paths.use(tags) : TrailUse::General;
-    if (use == RoutingUse::Normal && category != TrailUse::General)
-        return {};
-    if (use == RoutingUse::Drag && category == TrailUse::Excluded)
         return {};
     if (profile == "motorcycle" && (tags.has("highway", "path") || tags.has("highway", "footway") ||
                                     tags.has("highway", "cycleway") || tags.has("highway", "bridleway"))) {
@@ -212,7 +229,7 @@ Travel Profile::travel(const Tags &tags, RoutingUse use) const {
         return {};
     float speed = std::clamp(result[Speed], speedMin, speedMax) / 3.6f;
     return {int(result[Direction]), speed, std::min(speed * result[Priority], speedMax / 3.6f),
-            result[Transition], use == RoutingUse::Pointed || category == TrailUse::Exception};
+            result[Transition], use == RoutingUse::Pointed};
 }
 float Profile::obstacle(const Tags &tags, RoutingUse use) const {
     if (forbidden(tags, use))

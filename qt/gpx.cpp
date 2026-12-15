@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "gpxdom.h"
 #include "track.h"
+#include <QDateTime>
 #include <QLocale>
 #include <QXmlStreamReader>
 #include <QXmlStreamWriter>
@@ -95,7 +97,7 @@ int checkedInt(QStringView value) {
         throw Error("Indice de trace GPX incorrect.");
     return n;
 }
-Entry readPoint(QXmlStreamReader &x) {
+Entry readPoint(QXmlStreamReader &x, TrackMark *mark = nullptr) {
     Entry entry;
     auto &g = entry.point.geo;
     bool lat = false, lon = false;
@@ -103,8 +105,31 @@ Entry readPoint(QXmlStreamReader &x) {
     g.lon = x.attributes().value("lon").toDouble(&lon);
     if (!lat || !lon || !g.valid())
         throw Error("Coordonnées GPX invalides.");
+    auto reading = [&] {
+        bool ok;
+        auto value = x.readElementText().toDouble(&ok);
+        return ok && std::isfinite(value) && value >= 0 ? value : missing;
+    };
     while (x.readNextStartElement()) {
-        if (x.name() == u"ele") {
+        if (mark && x.name() == u"name")
+            mark->name = x.readElementText();
+        else if (mark && x.name() == u"desc")
+            mark->description = x.readElementText();
+        else if (mark && x.name() == u"cmt")
+            mark->comment = x.readElementText();
+        else if (mark && x.name() == u"type")
+            mark->category = x.readElementText();
+        else if (mark && x.name() == u"time")
+            mark->time = x.readElementText();
+        else if (x.name() == u"time") {
+            auto time = QDateTime::fromString(x.readElementText(), Qt::ISODateWithMs);
+            if (time.isValid())
+                entry.point.timeMs = time.toMSecsSinceEpoch();
+        } else if (x.name() == u"speed")
+            entry.point.speed = reading();
+        else if (x.name() == u"hdop")
+            entry.point.hdop = reading();
+        else if (x.name() == u"ele") {
             bool ok;
             double v = x.readElementText().toDouble(&ok);
             if (ok && v > -12000 && v < 10000)
@@ -115,7 +140,30 @@ Entry readPoint(QXmlStreamReader &x) {
                 entry.name += (entry.name.isEmpty() ? "" : " · ") + value;
         } else if (x.name() == u"extensions") {
             while (x.readNextStartElement()) {
-                if (x.name() == u"profile")
+                if (mark && x.name() == u"color")
+                    mark->color = x.readElementText();
+                else if (mark && x.name() == u"icon")
+                    mark->icon = x.readElementText();
+                else if (mark && x.name() == u"address")
+                    mark->address = x.readElementText();
+                else if (mark && x.name() == u"background")
+                    mark->shape = x.readElementText();
+                else if (mark && x.name() == u"hidden")
+                    mark->hidden = x.readElementText() == "true";
+                else if (mark)
+                    x.skipCurrentElement();
+                else if (x.name() == u"speed")
+                    entry.point.speed = reading();
+                else if (x.name() == u"passage" && x.namespaceUri() == u"urn:offroad:qt:1") {
+                    const auto value = x.readElementText();
+                    entry.point.passage = value == "fixed" ? 1 : value == "free" ? -1 : 0;
+                } else if (x.name() == u"routeJoin" && x.namespaceUri() == u"urn:offroad:qt:1")
+                    entry.point.routeJoin = x.readElementText() == "true";
+                else if (x.name() == u"rgeAlti" && x.namespaceUri() == u"urn:offroad:qt:1") {
+                    int step = x.readElementText().toInt();
+                    if (step == 1 || step == 5)
+                        entry.point.terrainStep = quint8(step);
+                } else if (x.name() == u"profile")
                     entry.profile = x.readElementText();
                 else if (x.name() == u"turn")
                     entry.turn = x.readElementText();
@@ -158,6 +206,7 @@ void extensions(QXmlStreamReader &x, Part &part) {
                     auto profile = a.value(u"urn:offroad:qt:1", u"profile").toString();
                     if (modes.contains(profile))
                         rec.section.mode = profile;
+                    rec.section.straight = profile == "default";
                     rec.section.angle = a.value("turnAngle").toDouble();
                     rec.section.seconds = a.value("segmentTime").toDouble();
                     if (!(rec.section.seconds >= 0 && rec.section.seconds < 1e8))
@@ -189,7 +238,7 @@ Rules decode(const QString &ids, const Rules &dict) {
     return result;
 }
 void appendPart(Track &t, Part &part, const Part *route) {
-    if (part.points.size() < 2)
+    if (part.points.empty())
         return;
     int start = int(t.points.size());
     for (auto &entry : part.points) {
@@ -201,6 +250,7 @@ void appendPart(Track &t, Part &part, const Part *route) {
         if (t.airLine && i > 0 && i < int(start + part.points.size() - 1))
             t.stops.push_back(i);
     }
+    QMap<int, QString> legProfiles;
     if (route)
         for (auto &e : route->points) {
             if (t.mode.isEmpty() && modes.contains(e.profile))
@@ -210,6 +260,8 @@ void appendPart(Track &t, Part &part, const Part *route) {
             if (size_t(e.index) >= part.points.size())
                 throw Error("Étape en dehors de la trace.");
             int i = start + e.index;
+            if (e.via && (modes.contains(e.profile) || e.profile == "default"))
+                legProfiles.insert(i, e.profile);
             if (e.via && i > 0 && size_t(i) + 1 < t.points.size())
                 t.stops.push_back(i);
             if (!e.name.isEmpty())
@@ -222,6 +274,16 @@ void appendPart(Track &t, Part &part, const Part *route) {
         Segment &s = r.section;
         s.from = r.index == -1 ? next : start + r.index;
         s.to = s.from + r.length - 1;
+        if (s.mode.isEmpty() && !s.straight) {
+            auto where = legProfiles.upperBound(s.from);
+            if (where != legProfiles.begin()) {
+                --where;
+                if (where.value() == "default")
+                    s.straight = true;
+                else
+                    s.mode = where.value() == mobileProfile(t.mode) ? t.mode : where.value();
+            }
+        }
         if (r.length < 2 || s.to >= int(t.points.size()))
             throw Error("Un segment OsmAnd dépasse la trace GPX.");
         next = s.to;
@@ -265,21 +327,34 @@ QByteArray gpx(const Track &t, GpxPrecision precision) {
     x.writeStartElement("gpx");
     x.writeDefaultNamespace("http://www.topografix.com/GPX/1/1");
     x.writeNamespace("https://osmand.net/docs/technical/osmand-file-formats/osmand-gpx", "osmand");
+    bool local = std::any_of(t.points.begin(), t.points.end(),
+                             [](auto &p) { return p.terrainStep || p.passage || p.routeJoin; });
+    if (local)
+        x.writeNamespace("urn:offroad:qt:1", "offroad");
     x.writeAttribute("version", "1.1");
     x.writeAttribute("creator", "OsmAndRouterV2");
     x.writeStartElement("metadata");
     x.writeTextElement("name", t.name);
+    if (!t.description.isEmpty())
+        x.writeTextElement("desc", t.description);
     x.writeStartElement("copyright");
     x.writeAttribute("author", "OpenStreetMap contributors");
     x.writeTextElement("license", "https://www.openstreetmap.org/copyright");
     x.writeEndElement();
-    if (t.mode == "vtt" || t.mode == "enduro")
-        x.writeTextElement("keywords", "offroad-" + t.mode);
+    if (const auto key = offroadKeyword(t.mode); !key.isEmpty())
+        x.writeTextElement("keywords", key);
+    if (!t.activity.isEmpty()) {
+        x.writeStartElement("extensions");
+        x.writeTextElement("osmand:activity", t.activity);
+        x.writeEndElement();
+    }
     x.writeEndElement();
     x.writeStartElement("rte");
     for (int i : t.stops) {
         x.writeStartElement("rtept");
         coordinate(x, t.points.at(i).geo, digits);
+        if (t.annotations.contains(i))
+            x.writeTextElement("name", t.annotations.value(i));
         x.writeStartElement("extensions");
         x.writeTextElement("osmand:profile", mobileProfile(t.mode));
         x.writeTextElement("osmand:trkpt_idx", QString::number(i));
@@ -295,6 +370,19 @@ QByteArray gpx(const Track &t, GpxPrecision precision) {
         coordinate(x, p.geo, digits);
         if (std::isfinite(p.height))
             x.writeTextElement("ele", QString::number(p.height, 'f', elevationDigits));
+        int index = int(&p - t.points.data());
+        if (t.annotations.contains(index))
+            x.writeTextElement("name", t.annotations.value(index));
+        if (p.terrainStep || p.passage || p.routeJoin) {
+            x.writeStartElement("extensions");
+            if (p.terrainStep)
+                x.writeTextElement("offroad:rgeAlti", QString::number(p.terrainStep));
+            if (p.passage)
+                x.writeTextElement("offroad:passage", p.passage > 0 ? "fixed" : "free");
+            if (p.routeJoin)
+                x.writeTextElement("offroad:routeJoin", "true");
+            x.writeEndElement();
+        }
         x.writeEndElement();
     }
     segments(x, t);
@@ -313,6 +401,8 @@ Track importGpx(const QByteArray &data) {
     Track t;
     t.original = data;
     QXmlStreamReader x(data);
+    if (data.contains("<gpxx:") && !data.contains("xmlns:gpxx"))
+        x.addExtraNamespaceDeclaration({"gpxx", gpxdom::garminNs});
     while (!x.atEnd() && !x.isStartElement()) {
         if (x.readNext() == QXmlStreamReader::DTD)
             throw Error("Les déclarations DTD sont refusées.");
@@ -325,13 +415,25 @@ Track importGpx(const QByteArray &data) {
             while (x.readNextStartElement()) {
                 if (x.name() == u"name")
                     t.name = x.readElementText().simplified();
-                else if (x.name() == u"keywords") {
+                else if (x.name() == u"desc")
+                    t.description = x.readElementText();
+                else if (x.name() == u"extensions") {
+                    while (x.readNextStartElement()) {
+                        if (x.name() == u"activity")
+                            t.activity = x.readElementText();
+                        else
+                            x.skipCurrentElement();
+                    }
+                } else if (x.name() == u"keywords") {
                     auto key = x.readElementText();
-                    if (key == "offroad-vtt" || key == "offroad-enduro")
-                        t.mode = key.mid(8);
+                    if (auto mode = profileForKeyword(key); !mode.isEmpty())
+                        t.mode = mode;
                 } else
                     x.skipCurrentElement();
             }
+        } else if (x.name() == u"wpt") {
+            auto &mark = t.marks.emplace_back();
+            mark.point = readPoint(x, &mark).point.geo;
         } else if (x.name() == u"rte") {
             Part &r = routes.emplace_back();
             while (x.readNextStartElement()) {
@@ -344,8 +446,12 @@ Track importGpx(const QByteArray &data) {
             }
         } else if (x.name() == u"trk") {
             while (x.readNextStartElement()) {
-                if (x.name() == u"name")
-                    t.name = x.readElementText().simplified();
+                if (x.name() == u"name") {
+                    auto name = x.readElementText().simplified();
+                    if (t.name.isEmpty() || parts.empty())
+                        t.name = name;
+                } else if (x.name() == u"desc" && t.description.isEmpty())
+                    t.description = x.readElementText();
                 else if (x.name() == u"trkseg") {
                     Part &part = parts.emplace_back();
                     while (x.readNextStartElement()) {
@@ -360,7 +466,7 @@ Track importGpx(const QByteArray &data) {
                     x.skipCurrentElement();
             }
         } else
-            x.skipCurrentElement(); // Un wpt libre ne fait pas partie du trajet.
+            x.skipCurrentElement();
     }
     while (!x.atEnd())
         x.readNext();
@@ -372,7 +478,8 @@ Track importGpx(const QByteArray &data) {
     t.stops.push_back(0);
     for (size_t i = 0; i < parts.size(); ++i)
         appendPart(t, parts[i], i < routes.size() ? &routes[i] : nullptr);
-    t.stops.push_back(int(t.points.size()) - 1);
+    if (t.points.size() > 1)
+        t.stops.push_back(int(t.points.size()) - 1);
     if (t.name.isEmpty())
         t.name = "Trace GPX";
     if (t.mode.isEmpty()) {

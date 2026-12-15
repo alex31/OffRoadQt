@@ -18,7 +18,7 @@ struct Replacement {
 };
 Point tracePoint(const Track &track, double index);
 std::optional<double> nearestPoint(const Track &track, Geo g, double radiusMetres, double after = -1,
-                                   const std::vector<XY> *projected = nullptr);
+                                   const std::vector<XY> *projected = nullptr, int first = 0, int last = -1);
 Portion distanceRange(const Track &track, double from, double to);
 Portion checkedPortion(const Track &track, Portion selection);
 Track calculateDetour(const Atlas &maps, const Track &track, Portion selection, Options options,

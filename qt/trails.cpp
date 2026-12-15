@@ -123,15 +123,12 @@ TrailUse TrailRules::use(const TrailGrades &grades) const {
         return TrailUse::General;
     // Un sentier peut également porter une balise tracktype. Cumuler la
     // règle de la famille et celle du grade, même s'il n'est pas affiché.
-    auto result = type > 0 ? get(TrailScale::Tracks, type) : TrailUse::General;
-    for (int i = 0; i < trailScaleCount; ++i) {
-        if (result == TrailUse::Excluded)
-            break;
-        auto choice = get(TrailScale(i), grades.levels[i]);
-        if (choice != TrailUse::General)
-            result = choice;
-    }
-    return result;
+    if (type > 0 && get(TrailScale::Tracks, type) == TrailUse::Excluded)
+        return TrailUse::Excluded;
+    for (int i = 0; i < trailScaleCount; ++i)
+        if (get(TrailScale(i), grades.levels[i]) == TrailUse::Excluded)
+            return TrailUse::Excluded;
+    return TrailUse::General;
 }
 
 QString TrailRules::reviewLabel(const Tags &tags) const {
@@ -160,37 +157,25 @@ QString TrailRules::reviewLabel(const Tags &tags) const {
     return result.join(" / ");
 }
 
-TrailRules TrailRules::forPointedClass(const TrailGrades &grades) const {
-    auto copy = *this;
-    auto permit = [&](TrailScale scale, int row) {
-        if (get(scale, row) == TrailUse::Excluded)
-            copy.set(scale, row, TrailUse::Exception);
-    };
-    if (grades.type > 0)
-        permit(TrailScale::Tracks, grades.type);
+int TrailRules::excludedCount(TrailScale scale) const {
+    int count = 0;
+    for (int j = 0; j < int(trailGroup(scale).levels.size()); ++j)
+        count += get(scale, j) == TrailUse::Excluded;
+    return count;
+}
+int TrailRules::excludedCount() const {
+    int count = 0;
     for (int i = 0; i < trailScaleCount; ++i)
-        permit(TrailScale(i), grades.levels[i]);
-    return copy;
+        count += excludedCount(TrailScale(i));
+    return count;
 }
-
-TrailRules TrailRules::forDrag() const {
-    auto copy = *this;
-    for (auto &row : copy.rules)
-        for (auto &entry : row)
-            if (entry == TrailUse::Exception)
-                entry = TrailUse::General;
-    return copy;
-}
-
 QStringList TrailRules::save() const {
     QStringList result;
     for (int i = 0; i < trailScaleCount; ++i) {
         auto &g = groups[i];
         for (int j = 0; j < int(g.levels.size()); ++j) {
-            auto state = get(TrailScale(i), j);
-            if (state != TrailUse::General)
-                result << QString("%1/%2/%3")
-                              .arg(g.key, g.levels[j].value, state == TrailUse::Exception ? "drag" : "off");
+            if (get(TrailScale(i), j) == TrailUse::Excluded)
+                result << QString("%1/%2/off").arg(g.key, g.levels[j].value);
         }
     }
     return result;
@@ -208,7 +193,9 @@ TrailRules TrailRules::load(const QStringList &entries) {
             continue;
         for (int i = 0; i < int(g.levels.size()); ++i)
             if (g.levels[i].value == parts[1])
-                result.set(scale, i, parts[2] == "drag" ? TrailUse::Exception : TrailUse::Excluded);
+                // Une ancienne case "Exception" laissait la liste principale
+                // décochée. Ne jamais élargir les autorisations à la migration.
+                result.set(scale, i, TrailUse::Excluded);
     }
     return result;
 }

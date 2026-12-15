@@ -201,6 +201,7 @@ class Drawing {
     std::vector<Poly> sea;
     std::unordered_set<quint64> seen;
     bool openWater = false;
+    bool overlay = false;
     bool canceled() const { return cancel && cancel(); }
     QPointF point(XY a) const { return v.middle() + (a.point() - center) * scale; }
     Poly poly(const std::vector<XY> &line) const {
@@ -213,21 +214,22 @@ class Drawing {
         }
         return q;
     }
-    void add(Feature &&f);
+    void add(const Feature &f);
+    void paintTrailOverlay(QImage &base, QImage &alternate);
     void pointLabel(const Feature &f, QPointF pos);
     void lineLabel(const Feature &f, const Poly &path, int kind);
     void areas();
     void ocean();
     void paintRoads(QImage &image);
-    void paintPrivateAccess();
+    void paintPrivateAccess(QPainter &p);
     void roads(QPainter &p, int first = Border, int end = Count, int from = 0, int to = 0) const;
-    void text();
+    void text(QPainter &p);
 
   public:
-    Drawing(View view, QPainter &painter, const Stop &token)
+    Drawing(View view, QPainter &painter, const Stop &token, bool onlyTrails = false)
         : v(view), z(int(std::floor(view.zoom + .15))), center(v.center.point()), scale(pixels(view.zoom)),
-          p(painter), cancel(token) {}
-    void paint(const Atlas &atlas, MapImage &map);
+          p(painter), cancel(token), overlay(onlyTrails) {}
+    void paint(const Atlas &atlas, MapImage &map, Drawing *extra = nullptr, const QImage *partial = nullptr);
 };
 
 void Drawing::pointLabel(const Feature &f, QPointF pos) {
@@ -309,7 +311,14 @@ void Drawing::lineLabel(const Feature &f, const Poly &path, int kind) {
                       need,
                       {}});
 }
-void Drawing::add(Feature &&f) {
+void Drawing::add(const Feature &f) {
+    if (overlay && !f.tags.has("access", "private")) {
+        if (!v.trails)
+            return;
+        auto h = f.tags.get("highway");
+        if (h != "track" && h != "path" && h != "bridleway" && !f.tags.has("route_mtb"))
+            return;
+    }
     if (f.line.size() > 1 && f.tags.has("natural", "coastline")) {
         Poly polyline;
         for (auto xy : f.line)
@@ -323,7 +332,7 @@ void Drawing::add(Feature &&f) {
     if (f.line.size() == 1) {
         if (restricted && z >= 15)
             privatePoints.push_back(point(f.line.front()));
-        if (!v.overview)
+        if (!v.overview && !overlay)
             pointLabel(f, point(f.line.front()));
         return;
     }
@@ -346,25 +355,27 @@ void Drawing::add(Feature &&f) {
             privateAreas.push_back(std::move(area));
     } else if (restricted && f.tags.has("highway"))
         privateWays.push_back(poly(f.line));
+    if (overlay && (!v.trails || !f.tags.has("highway")))
+        return;
     int k = (f.area || closed) ? land(f.tags, z) : -1;
-    f.area = k >= 0;
-    if (!f.area)
+    const bool isArea = k >= 0;
+    if (!isArea)
         k = lineKind(f.tags, z, v.trails);
     if (k < 0)
         return;
     Poly path = poly(f.line);
     if (path.size() < 2)
         return;
-    if (f.area) {
+    if (isArea) {
         auto rect = path.boundingRect();
         if (rect.width() < .6 || rect.height() < .6 || path.size() < 3)
             return;
-        if (!v.overview && z >= 13 && !f.name.isEmpty())
+        if (!overlay && !v.overview && z >= 13 && !f.name.isEmpty())
             pointLabel(f, rect.center());
         if (!v.overview && k == Lake && !f.name.isEmpty() && rect.width() > 130 && rect.height() > 50)
             labels.push_back({f.name, rect.center(), River, 320, 0, 0, {}});
     } else {
-        if (!v.overview)
+        if (!v.overview && !overlay)
             lineLabel(f, path, k);
         if (v.trails && v.scale == TrailScale::Tracks && z >= 12 && f.tags.has("route_mtb"))
             layers[Mtb].push_back({path, {}});
@@ -397,7 +408,7 @@ void Drawing::add(Feature &&f) {
     layers[k].push_back(std::move(shape));
 }
 
-void Drawing::paintPrivateAccess() {
+void Drawing::paintPrivateAccess(QPainter &p) {
     p.save();
     const auto pattern = privateHatch();
     p.setPen(QPen(QColor(186, 19, 37, 190), 1.25));
@@ -506,41 +517,46 @@ void Drawing::areas() {
     }
 }
 
+// Réserver des cœurs pour les calculs d'itinéraire et la fenêtre.
+// Chaque peintre intervient sur des lignes physiques disjointes.
+template <class Job> void paintBands(int height, bool parallel, const Job &paint) {
+    const int count =
+        parallel ? std::max(1, std::min({6, QThread::idealThreadCount() / 2, height / 160})) : 1;
+    auto stripe = [&](int i) { paint(i * height / count, (i + 1) * height / count); };
+    std::vector<std::future<void>> tasks;
+    for (int i = 1; i < count; ++i)
+        tasks.emplace_back(std::async(std::launch::async, stripe, i));
+    stripe(0);
+    for (auto &task : tasks)
+        task.get();
+}
+
 void Drawing::paintRoads(QImage &image) {
-    // Réserver des cœurs pour les calculs d’itinéraire et la fenêtre.
-    const int count = std::min({6, QThread::idealThreadCount() / 2, image.height() / 160});
-    if (count < 2 || v.zoom < 13 || v.dpr < 1 || v.overview) {
-        roads(p);
+    // Une fois la couche Pistes masquée, la carte OSM garde ses chemins ordinaires.
+    // Les traits fins restent sur le peintre principal pour préserver les arrondis.
+    roads(p, Border, Trail);
+    const int first = v.trails ? Cycle : Trail;
+    if (v.zoom < 13 || v.dpr < 1 || v.overview) {
+        roads(p, first, Mtb);
         return;
     }
-    // Qt rasterise différemment les traits de moins d’un pixel sous découpage.
-    // À partir du zoom 13, seuls les premiers calques peuvent en contenir.
-    roads(p, Border, Trail);
     if (canceled())
         return;
 
-    // Un peintre et une vue de l’image par bande. Le clip est posé en pixels
-    // physiques avant la mise à l’échelle. Les écritures sont disjointes et
-    // l’origine commune conserve les arrondis et les tirets aux raccords.
+    // Le clip est posé en pixels physiques avant la mise à l'échelle.
+    // L'origine commune conserve les arrondis et les tirets aux raccords.
     p.end();
     auto *bits = image.bits();
     const auto stride = image.bytesPerLine();
     const int width = image.width(), height = image.height();
-    auto stripe = [=, this](int i) {
-        const int from = i * height / count, to = (i + 1) * height / count;
+    paintBands(height, true, [=, this](int from, int to) {
         QImage canvas(bits, width, height, stride, QImage::Format_ARGB32_Premultiplied);
         QPainter pen(&canvas);
         pen.setClipRect(QRect(0, from, width, to - from));
         pen.scale(v.dpr, v.dpr);
         pen.setRenderHint(QPainter::Antialiasing);
-        roads(pen, Trail, Count, from, to);
-    };
-    std::vector<std::future<void>> tasks;
-    for (int i = 1; i < count; ++i)
-        tasks.emplace_back(std::async(stripe, i));
-    stripe(0);
-    for (auto &task : tasks)
-        task.get();
+        roads(pen, first, Mtb, from, to);
+    });
     p.begin(&image);
     p.setRenderHint(QPainter::Antialiasing);
 }
@@ -620,7 +636,7 @@ void Drawing::roads(QPainter &p, int first, int end, int from, int to) const {
     }
 }
 
-void Drawing::text() {
+void Drawing::text(QPainter &p) {
     std::stable_sort(labels.begin(), labels.end(), [](auto &a, auto &b) { return a.priority > b.priority; });
     std::vector<QRectF> busy;
     QHash<QString, QPointF> drawn;
@@ -737,7 +753,90 @@ void Drawing::text() {
     }
 }
 
-void Drawing::paint(const Atlas &atlas, MapImage &map) {
+void Drawing::paintTrailOverlay(QImage &base, QImage &alternate) {
+    p.setRenderHint(QPainter::Antialiasing);
+    auto annotations = [&](QPainter &target) {
+        target.setRenderHint(QPainter::Antialiasing);
+        paintPrivateAccess(target);
+        text(target);
+    };
+    if (!v.trails || (layers[Trail].empty() && layers[Trackway].empty() && layers[Mtb].empty())) {
+        if (!v.overview)
+            annotations(p);
+        return;
+    }
+    // Les liserés, les tirets et les itinéraires VTT forment une seule couche.
+    // Les accès privés et les textes au premier plan conservent leur opacité.
+    QImage fixed;
+    if (!v.overview &&
+        (!labels.empty() || !privateAreas.empty() || !privateWays.empty() || !privatePoints.empty())) {
+        fixed = QImage(base.size(), QImage::Format_ARGB32_Premultiplied);
+        if (fixed.isNull())
+            throw Error("Taille de la couche des pistes invalide.");
+        fixed.setDevicePixelRatio(v.dpr);
+        fixed.fill(Qt::transparent);
+        QPainter symbols(&fixed);
+        annotations(symbols);
+    }
+    if (canceled())
+        return;
+    alternate = QImage(base.size(), base.format());
+    if (alternate.isNull())
+        throw Error("Mémoire insuffisante pour les pistes.");
+    alternate.setDevicePixelRatio(v.dpr);
+    p.end();
+    QImage strokes(base.size(), QImage::Format_ARGB32_Premultiplied);
+    if (strokes.isNull())
+        throw Error("Taille de la couche des pistes invalide.");
+    auto *bits = base.bits(), *other = alternate.bits(), *inkBits = strokes.bits();
+    const auto stride = base.bytesPerLine(), strideOther = alternate.bytesPerLine();
+    const auto inkStride = strokes.bytesPerLine();
+    const int width = base.width(), height = base.height();
+    const auto *labelsBits = fixed.constBits();
+    const auto labelsStride = fixed.bytesPerLine();
+    const auto format = base.format();
+    // Une même origine pour tous les peintres préserve la phase des pointillés.
+    // Les deux niveaux sont composés à partir des mêmes pixels de piste.
+    paintBands(height, !v.overview && v.zoom >= 13 && v.dpr >= 1, [=, this](int from, int to) {
+        QImage canvas(bits + from * stride, width, to - from, stride, format);
+        QImage dim(other + from * strideOther, width, to - from, strideOther, format);
+        QImage ink(inkBits + from * inkStride, width, to - from, inkStride,
+                   QImage::Format_ARGB32_Premultiplied);
+        ink.fill(Qt::transparent);
+        {
+            QImage full(inkBits, width, height, inkStride, QImage::Format_ARGB32_Premultiplied);
+            QPainter lines(&full);
+            lines.setClipRect(QRect(0, from, width, to - from));
+            lines.scale(v.dpr, v.dpr);
+            lines.setRenderHint(QPainter::Antialiasing);
+            roads(lines, Trail, Trackway + 1, from, to);
+            roads(lines, Mtb, Count, from, to);
+        }
+        auto stamp = [&](QImage &image, bool subdued) {
+            QPainter out(&image);
+            if (subdued) {
+                // Copier aussi les pixels transparents de la surcouche Tracestrack.
+                out.setCompositionMode(QPainter::CompositionMode_Source);
+                out.drawImage(0, 0, canvas);
+                out.setCompositionMode(QPainter::CompositionMode_SourceOver);
+            }
+            out.setOpacity(layerOpacity(subdued));
+            out.drawImage(0, 0, ink);
+            if (labelsBits) {
+                out.setOpacity(1.);
+                QImage symbols(labelsBits + from * labelsStride, width, to - from, labelsStride,
+                               QImage::Format_ARGB32_Premultiplied);
+                out.drawImage(0, 0, symbols);
+            }
+        };
+        stamp(dim, true);
+        stamp(canvas, false);
+    });
+    p.begin(&base);
+    p.setRenderHint(QPainter::Antialiasing);
+}
+
+void Drawing::paint(const Atlas &atlas, MapImage &map, Drawing *extra, const QImage *partial) {
     auto region = v.bounds().expanded(24. / scale);
     for (bool base : {false, true}) {
         if (canceled())
@@ -759,13 +858,22 @@ void Drawing::paint(const Atlas &atlas, MapImage &map) {
                         ++map.objects;
                         if (!base)
                             map.detailed = true;
-                        add(std::move(f));
+                        add(f);
+                        if (extra)
+                            extra->add(f);
                     });
                 }
             }
         }
         if (map.detailed && z >= 9)
             break;
+    }
+    if (extra && !partial)
+        extra->paintTrailOverlay(map.trailOverlay, map.alternateOverlay);
+    if (overlay) {
+        paintTrailOverlay(map.image, map.alternateImage);
+        map.trails = std::move(trails);
+        return;
     }
     // Deux départements peuvent contenir des versions simplifiées différentes
     // du même littoral. Aux échelles régionales, utiliser le contour mondial
@@ -799,13 +907,29 @@ void Drawing::paint(const Atlas &atlas, MapImage &map) {
     ocean();
     areas();
     paintRoads(map.image);
-    if (!v.overview) {
-        paintPrivateAccess();
-        text();
+    if (partial) {
+        // La même couche de pistes couvre la feuille et les bords OSM sans
+        // être dessinée deux fois hors de l’emprise de la feuille.
+        if (!v.overview)
+            text(p);
+        p.drawImage(QPointF(), *partial);
+        extra->paintTrailOverlay(map.image, map.alternateImage);
+    } else {
+        paintTrailOverlay(map.image, map.alternateImage);
     }
     map.trails = std::move(trails);
 }
 } // namespace
+
+void MapImage::setSubdued(bool on) {
+    if (subdued == on)
+        return;
+    if (!alternateImage.isNull())
+        image.swap(alternateImage);
+    if (!alternateOverlay.isNull())
+        trailOverlay.swap(alternateOverlay);
+    subdued = on;
+}
 
 QString MapImage::trailInfo(QPointF at, const TrailRules &rules) const {
     // On interroge la géométrie effectivement dessinée sans rouvrir les OBF.
@@ -848,37 +972,55 @@ QString MapImage::trailInfo(QPointF at, const TrailRules &rules) const {
         text << "Itinéraire VTT";
     if (closest->privateAccess)
         text << "Accès privé · Autorisation à vérifier";
-    switch (rules.use(grades)) {
-    case TrailUse::Exception:
-        text << "Filtre de routage · Exception en glissant la trace";
-        break;
-    case TrailUse::Excluded:
-        text << "Exclu du calcul automatique · À vérifier si vous le pointez";
-        break;
-    case TrailUse::General:
-        break;
-    }
+    if (rules.use(grades) == TrailUse::Excluded)
+        text << "Chemin décoché pour ce profil · Exclu de tous les calculs";
     return text.join('\n');
 }
 
-MapImage render(const Atlas &atlas, View view, const Stop &cancel) {
+MapImage render(const Atlas &atlas, View view, const Stop &cancel, Backdrop backdrop, bool separateTrails) {
     MapImage result;
     result.view = view;
     try {
-        result.image = QImage(view.size * view.dpr, QImage::Format_ARGB32_Premultiplied);
+        const bool external = !backdrop.image.isNull();
+        const bool partial = external && backdrop.partial;
+        if (external && !partial) {
+            result.image = std::move(backdrop.image);
+        } else {
+            result.image = QImage(view.size * view.dpr, QImage::Format_ARGB32_Premultiplied);
+            result.image.setDevicePixelRatio(view.dpr);
+            result.image.fill(paper);
+        }
+        result.credit = std::move(backdrop.credit);
+        result.backgroundNote = std::move(backdrop.note);
+        result.backgroundObjects = backdrop.objects;
         if (result.image.isNull())
             throw Error("Taille de la carte invalide.");
-        result.image.setDevicePixelRatio(view.dpr);
-        result.image.fill(paper);
         QPainter painter(&result.image);
-        Drawing(view, painter, cancel).paint(atlas, result);
+        Drawing drawing(view, painter, cancel, external && !partial);
+        if (partial) {
+            Drawing extra(view, painter, cancel, true);
+            drawing.paint(atlas, result, &extra, &backdrop.image);
+        } else if (separateTrails && !atlas.files.empty() && view.zoom >= 11.85) {
+            // Le réseau n'est lu qu'une fois par cadrage. La carte OBF reste sous les
+            // tuiles manquantes et ses chemins passent au-dessus des tuiles reçues.
+            result.trailOverlay = QImage(result.image.size(), QImage::Format_ARGB32_Premultiplied);
+            if (result.trailOverlay.isNull())
+                throw Error("Taille de la couche des pistes invalide.");
+            result.trailOverlay.setDevicePixelRatio(view.dpr);
+            result.trailOverlay.fill(Qt::transparent);
+            QPainter p(&result.trailOverlay);
+            Drawing extra(view, p, cancel, true);
+            drawing.paint(atlas, result, &extra);
+        } else
+            drawing.paint(atlas, result);
     } catch (const std::exception &e) {
         result.error = QString::fromUtf8(e.what());
     }
     return result;
 }
 
-void trace(QPainter &p, const View &view, const Track &track, bool arrows, QColor color) {
+void trace(QPainter &p, const View &view, const Track &track, TraceDisplay display, QColor color,
+           const std::vector<QRgb> &colors) {
     p.save();
     p.setRenderHint(QPainter::Antialiasing);
     std::vector<Poly> strokes;
@@ -910,6 +1052,20 @@ void trace(QPainter &p, const View &view, const Track &track, bool arrows, QColo
         }
         p.setBrush(Qt::NoBrush);
     }
+    if (display == TraceDisplay::Original) {
+        // Le fond de comparaison n'est pas un deuxième parcours à suivre.
+        // Réserver les flèches à la proposition et garder les accès privés.
+        for (auto pen :
+             {QPen(QColor(255, 255, 255, 225), 5.), QPen(QColor(49, 87, 218, 206), 3.25, Qt::DashLine)}) {
+            pen.setJoinStyle(Qt::RoundJoin);
+            pen.setCapStyle(Qt::RoundCap);
+            p.setPen(pen);
+            for (const auto &s : strokes)
+                p.drawPolyline(s);
+        }
+        p.restore();
+        return;
+    }
     for (auto pen :
          {QPen(QColor(12, 44, 86, 80), 10.), QPen(QColor(255, 255, 255, 245), 8.5), QPen(color, 5.25)}) {
         pen.setCapStyle(Qt::RoundCap);
@@ -920,11 +1076,39 @@ void trace(QPainter &p, const View &view, const Track &track, bool arrows, QColo
         for (auto &s : strokes)
             p.drawPolyline(s);
     }
-    if (arrows)
-        paintDirections(p, strokes, QRectF(QPointF(), view.size), color);
+    const bool colored = !colors.empty() && colors.size() == track.points.size();
+    if (colored) {
+        size_t start = 0;
+        for (const auto &stroke : strokes) {
+            for (int i = 0; i + 1 < stroke.size();) {
+                int first = i;
+                auto rgb = colors[start + i];
+                do {
+                    ++i;
+                } while (i + 1 < stroke.size() && colors[start + i] == rgb);
+                p.setPen(QPen(QColor::fromRgb(rgb), 5.65, track.airLine ? Qt::DashLine : Qt::SolidLine,
+                              Qt::RoundCap, Qt::RoundJoin));
+                p.drawPolyline(stroke.constData() + first, i - first + 1);
+            }
+            start += stroke.size();
+        }
+    }
+    paintDirections(p, strokes, QRectF(QPointF(), view.size), colored ? QColor("#253b48") : color);
     p.restore();
 }
 
+const QPainterPath &markerOutline() {
+    static const auto shape = [] {
+        QPainterPath pin;
+        pin.moveTo(0, 0);
+        pin.cubicTo(-4, -6, -15, -15, -15, -24);
+        pin.arcTo(-15, -39, 30, 30, 180, -180);
+        pin.cubicTo(15, -15, 4, -6, 0, 0);
+        pin.closeSubpath();
+        return pin;
+    }();
+    return shape;
+}
 void marker(QPainter &p, QPointF center, QString label, QColor color, double factor) {
     p.save();
     p.setRenderHint(QPainter::Antialiasing);
@@ -933,15 +1117,9 @@ void marker(QPainter &p, QPointF center, QString label, QColor color, double fac
     p.setPen(Qt::NoPen);
     p.setBrush(QColor(16, 31, 37, 48));
     p.drawEllipse(QPointF(0, 1.8), 8, 3);
-    QPainterPath pin;
-    pin.moveTo(0, 0);
-    pin.cubicTo(-4, -6, -15, -15, -15, -24);
-    pin.arcTo(-15, -39, 30, 30, 180, -180);
-    pin.cubicTo(15, -15, 4, -6, 0, 0);
-    pin.closeSubpath();
     p.setBrush(color);
     p.setPen(QPen(Qt::white, 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    p.drawPath(pin);
+    p.drawPath(markerOutline());
     p.setFont(typeface(label.size() > 1 ? 12 : 15, QFont::Bold));
     p.setPen(Qt::white);
     p.drawText(QRectF(-14, -38, 28, 28), Qt::AlignCenter, label);
